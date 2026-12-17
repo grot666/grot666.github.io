@@ -106,7 +106,7 @@ structural 规则看起来像校验器的洁癖，后面会变成 Server-Side Ap
 
 因此 CRD 提交之后除了等 `Established`，还要看 conditions 里没有 `NonStructural=True`。`NamesAccepted` 也值得看一眼：plural、singular、kind 与已有资源冲突时，端点不会按你期望的名字出现。实验 2 的 jsonpath 会把这些 type 都打出来。只盯着 `Established`，会漏掉“端点起来了，但 schema 不结构完整”的情况。
 
-自定义对象的 `metadata.generation` 从 1 开始。改 `spec.color` 再读一次，generation 应该变成 2；只 patch status 子资源则不应增加。后一种写法是下一篇的全部内容，这里先不要把 status 写进 Git。Git 里的 Widget 清单只保留 `spec`。控制器和人各写各的子资源，靠的就是第 2 篇那两条 URL，而不是把整份对象来回 apply。下一次写 CRD 时，先把这份清单放进 Git，再单独考虑谁有资格写 status。
+自定义对象的 `metadata.generation` 从 1 开始。改 `spec.color` 再读一次，generation 应该变成 2；只 patch status 子资源则不应增加。后一种写法是下一篇的全部内容，这里先不要把 status 写进 Git。Git 里的 Widget 清单只保留 `spec`。控制器和人各写各的子资源，靠的就是第 2 篇那两条 URL，而不是把整份对象来回 apply。下一次写 CRD 时，先把这份清单放进 Git，再单独考虑谁有资格写 status。权限不够时，失败会出现在 status 子资源上，主资源的 spec 仍然能改。把这两条请求分开记在排障笔记里，不要并成同一次失败。
 
 ## 动手实验
 
