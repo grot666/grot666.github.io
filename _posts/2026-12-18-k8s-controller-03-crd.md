@@ -84,6 +84,22 @@ flowchart LR
 
 图里失败发生在端点出现之前。schema 校验发生在端点出现之后。两种错误信息不要混在一份排障记录里。
 
+### 多版本只改 apiVersion，不会把旧对象重写一遍
+
+只有一个版本时，上面的 CRD 就够了。一旦 `spec.versions` 里有两个 served 版本，就要面对存储和转换。
+
+版本化文档写明：对象写入时，按当时的 storage version 存进 etcd。之后如果把 storage version 换成另一个版本，已经存着的对象不会被自动转换。只有新建或再次更新的对象，才会写成新的 storage version。一个对象在任意时刻只以一个 storage version 编码。从未当过 storage version 的版本里，不会有对象。
+
+转换策略有两类。`None` 假定各版本 schema 相同，只把自定义对象的 `apiVersion` 改成被请求的那个版本，并可能按 schema 裁剪未知字段。schema 真的不一样时要用 Webhook，由外部服务做转换。没有 webhook 却把策略写成 Webhook，读旧对象会失败。本系列第 8 篇只用一个版本，避免在还没写控制器时引入转换服务。
+
+判断端点是否就绪，除了看 `Established`，还可以问 discovery：
+
+```bash
+kubectl api-resources --api-group=demo.example.com
+```
+
+CRD 刚 apply、这条命令还没有 `widgets` 时，不要把 CR 的失败归到 schema。等 `api-resources` 能列出它，再谈校验和裁剪。
+
 ## 动手实验
 
 需要一个集群。没有的话：
