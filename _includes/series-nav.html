@@ -1,7 +1,7 @@
 {% if page.series %}
 {% assign series_posts = site.posts | where: "series", page.series | sort: "series_order" %}
 <div class="series-nav">
-  <p><a href="{{ '/series/' | append: page.series | append: '/' | relative_url }}">{{ page.series_title | default: page.series }}</a></p>
+  <p><a href="{{ '/series/' | append: page.series | append: '.html' | relative_url }}">{{ page.series_title | default: page.series }}</a></p>
   <ul>
     {% for post in series_posts %}
       <li{% if post.url == page.url %} class="current"{% endif %}>
