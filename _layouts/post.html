@@ -8,10 +8,19 @@ layout: default
 
 <p class="view">by {{ page.author | default: site.author }}</p>
 <a href="/">Back to index</a>
+
+{% if page.series %}
+  {% include series-nav.html %}
+{% endif %}
+
 {{content}}
+
+{% if page.series %}
+  {% include series-nav.html %}
+{% endif %}
+
 <a href="/">Back to index</a>
 <br>
 {% if page.tags %}
   <small>tags: <em>{{ page.tags | join: "</em> - <em>" }}</em></small>
 {% endif %}
-
