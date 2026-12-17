@@ -7,102 +7,168 @@ tags: ["k8s-controller", "Kubernetes", "reconcile"]
 series: "k8s-controller"
 series_title: "Kubernetes 控制器模式与声明式 API"
 series_order: 1
-description: "理解期望状态与实际状态的差异，以及 level-triggered reconcile 循环为何必须幂等。"
+description: "用 ReplicaSet 被删掉的 Pod 讲清期望状态、实际状态，以及控制器为什么必须按当前状态幂等地 reconcile。"
 ---
 
 ## 学习目标
 
-- 能用自己的话解释 desired state 与 observed state 的区别。
-- 能说清为什么 Kubernetes 控制器是 level-triggered 而非 edge-triggered。
-- 能解释控制器为什么必须幂等，以及不幂等会导致什么问题。
-- 能在 kind 集群中通过删除 Pod 和修改副本数观察 Deployment/ReplicaSet 的 reconcile 行为。
+读完并做完实验后，你应该能：
+
+- 指出一个对象里哪一段是期望状态（desired state），哪一段是实际状态（observed state），以及这两段分别由谁来写。
+- 解释“删掉一个 Pod 又长出来”并不是控制器记住了删除事件，而是它又看了一眼当前数量。
+- 说出 level-triggered 和 edge-triggered 的差别，并说明控制器崩溃重启后为什么还能继续工作。
+- 判断一段 reconcile 伪代码是否幂等：同样的集群状态被处理两次，结果是否仍然正确。
+- 在 kind 里复现两件事：删 Pod 后被补回；直接改 Deployment 拥有的 ReplicaSet 副本数后被改回去。
 
 ## 前置知识
 
-你已经在[Learning Notes on Kubernetes](/2024/01/09/k8s/) 里接触过 Pod、Deployment 的基本概念。本篇不重复这些概念，而是把它们放到“控制器如何工作”的视角下重新理解。
+你已经在 [Learning Notes on Kubernetes](/2024/01/09/k8s.html) 里接触过 Pod、Deployment、Service 这几个名字。本篇不重复“Pod 是什么”，只回答一个更底层的问题：这些对象被写进 API Server 之后，谁在负责让集群真的变成那样。
+
+本篇实验用 Kubernetes 1.36 到 1.38 都能做。写作时最新稳定版是 1.38.0（2026-12-16 发布）。这一篇里的 reconcile 行为在这几个小版本之间没有变化。
 
 ## 引子
 
-你用 `kubectl scale deployment myapp --replicas=3` 把副本数改成 3，然后手动 `kubectl delete pod` 删掉其中一个 Pod。几秒后又出现了一个新的 Pod。这个行为你很熟悉，但它背后发生了什么？
+把副本数设成 2，然后删掉其中一个 Pod。几秒后集群里又是两个 Running 的 Pod。日常排障时这像一句口诀：控制器“监听到删除，于是新建了一个”。
 
-如果你认为“Deployment 监听了一个删除事件，然后创建了新 Pod”，那么下一个问题是：如果控制器正好没看到这个事件呢？如果 API Server 重启了呢？如果控制器自己重启了呢？
+口诀在控制器没掉线时碰巧成立，解释不了另外三种情况。
 
-这就是声明式 API 要解决的核心问题。
+- 控制器进程刚好重启，删除发生在它还没连上 API Server 的那几秒。
+- watch 长连接断了，这条删除通知没有送到。
+- 你不是删 Pod，而是把一个本该有的 Pod 从来就没创建出来。
+
+三种情况下都没有“删除事件”可消费，但一个写对了的 ReplicaSet 控制器仍然会把 Pod 补到 2 个。它比较的不是事件，而是两份状态。
 
 ## 正文
 
-### 期望状态与实际状态
+### 期望状态写在 spec，实际状态写在 status
 
-Kubernetes 中大部分资源都有两个重要字段：
+Kubernetes 对象把“你想要什么”和“系统看到了什么”分成两段。官方文档的说法是：带 `spec` 的对象，由你在创建时写下你希望它具备的特征，也就是期望状态；`status` 描述对象的当前状态，由 Kubernetes 系统及其组件填写和更新。
 
-- `spec`：你声明的期望状态（desired state）。
-- `status`：控制器观察到的实际状态（observed state）。
+[对象模型](https://kubernetes.io/docs/concepts/overview/working-with-objects/)里这两句话把写权限也分开了。人（或 GitOps 控制器）改 `spec`。工作负载控制器改 `status`，以及为了兑现 `spec` 而去创建、删除别的对象。把手工观测写进 Git 里的 `status`，等于把一份会过期的缓存当成期望。后面讲 Argo CD 时会反复碰到这个边界，这里先记住：Git 里应该是 `spec`。
 
-你不直接告诉系统“去做什么”，而是告诉它“我希望世界变成什么样”。控制器的工作就是不断观察实际状态，如果和期望不一致，就执行动作让它们趋于一致。这个过程叫 **reconcile**（调和、靠拢）。
+控制器文档把循环说得很短：控制器是观察集群状态的控制循环，在需要时自己动手或请求别人动手，把当前状态往期望状态推近。对象的 `spec` 表示期望状态，对应的控制器负责让当前状态靠近它。
 
-一个简单的直觉模型：你把温度计设成 22°C（spec），控制器不断读取当前温度（status），如果偏低就打开加热，偏高就打开制冷。它不关心“谁把温度改了”，只关心“现在是不是 22°C”。
+以 ReplicaSet 为例，期望状态里和数量有关的字段就是 `.spec.replicas`。官方说明是：ReplicaSet 的目的是在任意时刻维持一组稳定的副本 Pod；你用 `.spec.replicas` 指定应该同时跑多少个，控制器会创建或删除 Pod 来对齐这个数字。
 
-### level-triggered 与 edge-triggered
+### 先看水位，不看边沿
 
-事件驱动（edge-triggered）的系统会说：“当发生删除 Pod 事件时，创建一个新 Pod。”这种方式对丢事件非常敏感——一旦没看到事件，系统就不知道该做什么。
+可以把它想成空调，而且只用这一次类比。设定 22°C 是期望。控制器读当前温度。低于 22 就加热，高于 22 就制冷。它不保存“谁在 14:03 把窗户打开了”。窗户开过、传感器闪断过、控制器自己重启过，都不改变下一步：再读一次当前温度。
 
-Kubernetes 控制器是 **level-triggered**：它只看当前的状态。当前有几个 Pod？期望有几个？不管之前发生过什么，只要差异存在，就继续执行动作直到一致。
+这种“每次都按当前水位决策”的方式叫 level-triggered（电平触发）。相对的 edge-triggered（边沿触发）是：只在“温度变化”这个边沿上动作。漏掉一次边沿，系统就不知道该补什么。
 
-这带来两个重要性质：
+Kubernetes 控制器文档没有使用 level-triggered 这个词，但它描述的就是这件事：观察状态，把当前状态推向期望状态。Job 控制器是文档里的例子：Job 创建之后，期望是这份 Job 完成，控制器让当前状态朝这个期望靠近。完成与否看的是现在的 Job 状态，不是创建请求在消息队列里还在不在。
 
-1. **容错**：控制器重启、网络闪断、API Server 瞬时不可用，都不会导致状态永久偏离。重启后它只要再看一眼当前状态就能继续工作。
-2. **幂等要求**：同一个状态可能被处理多次。如果控制器的动作不幂等，就会出问题。
+所以控制器重启不是灾难。它醒来之后重新 list 一遍自己关心的对象，再逐个 reconcile。漏掉的事件不会留下永久缺口，除非它的动作本身不幂等。
 
-### 为什么必须幂等
+```mermaid
+flowchart TD
+  A[读取 spec：期望] --> B[读取集群：实际]
+  B --> C{一致?}
+  C -->|是| D[本轮结束，等待下一次触发]
+  C -->|否| E[做一次把实际推向期望的动作]
+  E --> B
+```
 
-假设你写一个控制器，每次发现 Pod 数量不足就“创建一个新 Pod”。如果 reconcile 被触发了两次（比如因为缓存刷新或重启），它就会创建两个 Pod。这就是不幂等。
+这张图里没有“事件种类”这个分支。删除、扩容、控制器刚启动，进的是同一个比较。
 
-正确的做法是：计算“当前有几个，期望有几个，差多少”，然后只创建缺少的那部分。即使被调用多次，结果也是一样的。
+### 幂等：同一份状态处理两次，结果必须相同
 
-Deployment 控制器不直接管 Pod，它管 ReplicaSet；ReplicaSet 控制器再管 Pod。这些控制器都是 level-triggered 且幂等的。
+不幂等的写法往往长这样：
+
+```text
+如果 Pod 数量小于期望:
+    创建一个 Pod
+```
+
+看起来对。问题是 reconcile 会被调用多次：informer 重放、leader 切换、你自己的工作队列把同一个 key 入队两次。第一次调用已经创建了 Pod，但本地计数还没更新，第二次再创建，副本数就超过期望。
+
+幂等的写法先算差额，再只补差额：
+
+```text
+缺少 = 期望副本数 - 当前非终止 Pod 数
+如果 缺少 > 0:
+    创建 缺少 个 Pod
+如果 缺少 < 0:
+    删除多出来的 Pod
+```
+
+第二次进入时，当前数量已经等于期望，差额是 0，函数什么都不做。这就是幂等。ReplicaSet 文档写的“创建或删除 Pod 以对齐 `.spec.replicas`”指的是这种对齐，不是“每收到一次删除就无条件新建一个”。
+
+还有一个容易漏的细节：Pod 进入 Terminating 之后，短时间内对象还在。控制器如果把“正在删除的 Pod”算进现役数量，会以为还够；如果不算，又可能提前多创一个。官方 ReplicaSet 说明里提到，缩容或删除时 Pod 需要时间退出，总数可以短暂高于 `.spec.replicas`。所以“当前有几个”本身就需要定义清楚。本系列先把这个坑记在排障表里，第 5 篇讲删除和 finalizer 时再拆开。
+
+### Deployment 不直接数 Pod
+
+日常你操作的是 Deployment，不是 ReplicaSet。文档的原话是：Deployment 为 Pod 和 ReplicaSet 提供声明式更新。ReplicaSet 页面则建议：除非你要自己编排更新，否则不要直接使用 ReplicaSet；用 Deployment，把应用写在它的 `spec` 里。Deployment 页面还有一条直接的注意：不要去管理 Deployment 所拥有的 ReplicaSet。
+
+这两级控制器各看各的期望：
+
+| 控制器 | 它读的期望 | 它对齐的实际 |
+|---|---|---|
+| Deployment | Deployment 的 `.spec.replicas` 和 Pod 模板 | 它名下 ReplicaSet 的副本数，以及滚动更新时新旧 ReplicaSet 的交替 |
+| ReplicaSet | ReplicaSet 的 `.spec.replicas` 和标签选择器 | 匹配标签且归它所有的 Pod 数量 |
+
+只改 Deployment 的副本数，Deployment 控制器去改 ReplicaSet 的 `spec`，ReplicaSet 控制器再去改 Pod。缩放 Deployment 不会因为副本数变化就触发一次滚动发布。文档写明：诸如缩放 Deployment 这类更新不会触发 rollout。换镜像才会换 Pod 模板，那是另一条路径。
+
+因此“手动改副本数，看它被改回去”要改的是 **ReplicaSet**，不是 Deployment。改 Deployment 的 `.spec.replicas` 是在改期望本身，控制器会把集群做成新期望，不会把你的修改改回去。
 
 ## 动手实验
 
-实验环境：WSL2 + kind（或 k3d）。以下命令在 WSL 的 bash 中执行。
+环境：WSL2（Ubuntu）里的 bash，Docker Desktop 提供 Docker。下面用 [kind](https://kind.sigs.k8s.io/)。节点镜像不锁定小版本；做完后用 `kubectl version` 看服务端版本，确认它落在 1.36–1.38。若 kind 默认节点更高或更低，本篇两个现象仍然成立，但不要把输出里的版本号抄进笔记当成基准。
 
 ### 准备
 
 ```bash
 kind create cluster --name controller-demo
-kubectl get nodes
+kubectl version
+kubectl create deployment nginx --image=nginx:1.27 --replicas=2
+kubectl rollout status deployment/nginx
+kubectl get deploy,rs,pods -l app=nginx
 ```
 
-### 实验 1：删除 Pod 观察补回
+预期：1 个 Deployment，1 个 ReplicaSet，2 个 Pod 为 Running。ReplicaSet 的名字带有 Pod 模板哈希后缀，每次集群不同，不要写死。
+
+### 实验 1：删掉 Pod
 
 ```bash
-kubectl create deployment nginx --image=nginx:1.27 --replicas=2
 kubectl get pods -l app=nginx -w
 ```
 
-另开一个终端，删掉一个 Pod：
+另开一个终端：
 
 ```bash
 POD=$(kubectl get pod -l app=nginx -o jsonpath='{.items[0].metadata.name}')
-kubectl delete pod $POD
+kubectl delete pod "$POD" --wait=false
 ```
 
-观察：旧 Pod 进入 Terminating，几秒后出现新 Pod，最终仍是 2 个 Running。
+预期：旧 Pod 进入 Terminating，随后出现一个新 Pod，最终仍然是 2 个 Running。watch 里看不到“删除事件被某个控制器日志确认”。你看到的是结果：数量回到 `.spec.replicas`。
 
-### 实验 2：手动改副本数
+对照：如果对象没有控制器，删除就是真的没了。可以建一个裸 Pod 再删掉，它不会回来。
 
 ```bash
-kubectl scale deployment nginx --replicas=3
-kubectl get rs,pods -l app=nginx
+kubectl run orphan --image=nginx:1.27 --restart=Never
+kubectl delete pod orphan
+kubectl get pod orphan
 ```
 
-修改 Deployment 的 spec.replicas 为 1（会被控制器改回？不会，因为你改的是 desired state）：
+预期：`NotFound`。没有 ReplicaSet 在看“名为 orphan 的 Pod 应该存在”。
+
+### 实验 2：改 ReplicaSet 的副本数，看 Deployment 把它拉回去
+
+先确认 Deployment 的期望是 2，再把 **ReplicaSet** 扩到 5。
 
 ```bash
-kubectl patch deployment nginx --type=json -p='[{"op":"replace","path":"/spec/replicas","value":1}]'
-kubectl get deployment nginx
+RS=$(kubectl get rs -l app=nginx -o jsonpath='{.items[0].metadata.name}')
+kubectl scale "rs/$RS" --replicas=5
+sleep 3
+kubectl get deploy nginx -o jsonpath='replicas={.spec.replicas}{"\n"}'
+kubectl get rs "$RS" -o jsonpath='replicas={.spec.replicas} ready={.status.readyReplicas}{"\n"}'
 ```
 
-副本数会稳定在 1。如果你想让控制器把它改回，需要再次 scale 到 3。
+预期：Deployment 的 `.spec.replicas` 仍是 2。ReplicaSet 的 `.spec.replicas` 会回到 2，而不是停在 5。中间可能闪过大于 2 的 Pod 数，那是第 1 节说的短暂超额，等 Terminating 结束应回到 2。
+
+这就是“改回去”：你改的是下一层对象的期望，上一层控制器认为那不是自己的期望，于是再写一次。
+
+如果你执行的是 `kubectl scale deployment/nginx --replicas=5`，那是在修改期望。结果应稳定在 5，控制器不会改回 2。两种命令都跑一遍，把输出留在笔记里。
 
 ### 清理
 
@@ -113,31 +179,39 @@ kind delete cluster --name controller-demo
 ## 常见误区与排障
 
 | 现象 | 原因 | 处理 |
-|------|------|------|
-| 删除 Pod 后不补回 | 没有控制器管理（直接创建的 Pod）或控制器未运行 | 检查是否有 ownerReferences；检查 controller 日志 |
-| 修改 spec 后没有反应 | 控制器未监听该资源，或 reconcile 失败 | `kubectl describe` 看 events；看控制器日志 |
-| 副本数一直在变动 | 控制器不幂等或多个控制器冲突 | 检查是否有多个控制器在管理同一资源 |
+|---|---|---|
+| 删掉 Pod 后没有新 Pod | 这个 Pod 没有上层控制器，或标签不再匹配 ReplicaSet 的选择器 | `kubectl get pod -o yaml` 看 `ownerReferences`；核对 Pod 标签和 ReplicaSet 的 `selector` |
+| 把 Deployment 扩到 5，又“自动变回 2” | 同时有人（或另一套 GitOps）在写这个 Deployment 的 spec | `kubectl get deploy -o yaml` 看 `managedFields`，确认是谁在写 `.spec.replicas`。字段归属到第 6 篇再展开 |
+| 直接 `scale` ReplicaSet 之后副本数自己变回 Deployment 的数字 | 正常。Deployment 控制器在对齐自己的期望 | 要改副本数，改 Deployment，不要改它拥有的 ReplicaSet |
+| 副本数在两个值之间来回跳 | 两个写入者在争同一份期望，或者 reconcile 不幂等 | 先停掉其中一个控制器再观察。不要同时让两套自动化写同一个 Deployment |
+| 删除后 Pod 总数短时间大于期望 | 旧 Pod 还在 Terminating，新 Pod 已经创建 | 等旧 Pod 消失再判断，不要在这一两秒里下结论 |
 
 ## 自测题
 
-1. 为什么说 Kubernetes 控制器是 level-triggered？
-2. 如果控制器在处理过程中崩溃，重启后会发生什么？
-3. 为什么“每次发现不足就创建一个 Pod”这种写法不幂等？
+1. `status` 里的字段为什么不应该提交进 Git，当作下一轮期望？
+2. 控制器在处理到一半时崩溃，重启后为什么通常不需要重放崩溃前的事件？
+3. “Pod 数量不够就创建一个”为什么在 reconcile 被调用两次时会多创 Pod？
+4. 想观察“副本数被改回去”，应该 `kubectl scale` Deployment 还是它名下的 ReplicaSet？为什么？
 
 <details markdown="1"><summary>答案</summary>
 
-1. 因为它只根据当前 observed state 与 desired state 的差异做决策，而不是根据历史事件。
-2. 重启后会重新读取当前状态并继续 reconcile，不会因为“没看到之前的事件”而停止工作。
-3. 因为同一个差异状态可能触发多次 reconcile，导致创建超出期望数量的 Pod。
+1. `status` 是系统填的当前状态，会过期。期望写在 `spec`。把 status 提交进 Git，等于用一份观测结果覆盖期望。
+2. 因为它按当前状态做 level-triggered 的比较：醒来后重新读取 spec 和集群里的实际对象，再决定要不要动作。前提是这个动作幂等。
+3. 第一次调用已经创建了 Pod，第二次如果仍用过期的“数量不够”判断，就会再创建一个。幂等写法每次都用最新数量计算差额。
+4. scale ReplicaSet。Deployment 的 `.spec.replicas` 才是你声明的期望；改它是换期望，不是触发“改回”。Deployment 控制器会把名下 ReplicaSet 的副本数写回 Deployment 的期望。
 
 </details>
 
 ## 延伸阅读与参考资料
 
-- [Kubernetes Controllers](https://kubernetes.io/docs/concepts/architecture/controller/)
-- [Declarative Management of Kubernetes Objects](https://kubernetes.io/docs/tasks/manage-kubernetes-objects/declarative-config/)
-- [ReplicaSet](https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/)
+下面几份是本篇结论对应的原文，写作时都打开核对过。
+
+- [Controllers](https://kubernetes.io/docs/concepts/architecture/controller/)：控制器是观察集群状态的控制循环，把当前状态推向 `spec` 里的期望。
+- [Objects In Kubernetes](https://kubernetes.io/docs/concepts/overview/working-with-objects/)：`spec` 由你写下，`status` 由系统更新。
+- [ReplicaSet](https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/)：用 `.spec.replicas` 表示应维持的 Pod 数量。
+- [Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/)：不要管理 Deployment 所拥有的 ReplicaSet；缩放 Deployment 本身不会触发 rollout。
+- [Kubernetes v1.38 发布说明](https://kubernetes.io/blog/2026/12/16/kubernetes-v1-38-release/)：本系列写作时的最新稳定版。1.36 与 1.37 仍在维护窗口内。
 
 ## 下一篇预告
 
-下一篇我们会打开一个 Kubernetes 对象，看看它的全部字段，以及控制器是如何通过 list/watch “看见”变化的。
+下一篇打开同一个 Deployment 的完整 JSON，分清 `metadata.generation`、`resourceVersion` 和 `uid`，再用一次 raw watch 看控制器到底是怎样“看见”变化的。
