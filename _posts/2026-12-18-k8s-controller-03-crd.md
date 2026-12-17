@@ -100,6 +100,14 @@ kubectl api-resources --api-group=demo.example.com
 
 CRD 刚 apply、这条命令还没有 `widgets` 时，不要把 CR 的失败归到 schema。等 `api-resources` 能列出它，再谈校验和裁剪。
 
+### 为什么 schema 必须结构完整
+
+structural 规则看起来像校验器的洁癖，后面会变成 Server-Side Apply 的前提。字段要能被稳定地定位成一条路径，API Server 才能记录“这段 spec 是谁写的”。缺 `type` 的节点让路径不稳定，CRD 会在 `NonStructural` condition 里报出来，而不是等到第 6 篇的冲突实验才爆。
+
+因此 CRD 提交之后除了等 `Established`，还要看 conditions 里没有 `NonStructural=True`。`NamesAccepted` 也值得看一眼：plural、singular、kind 与已有资源冲突时，端点不会按你期望的名字出现。实验 2 的 jsonpath 会把这些 type 都打出来。只盯着 `Established`，会漏掉“端点起来了，但 schema 不结构完整”的情况。
+
+自定义对象的 `metadata.generation` 从 1 开始。改 `spec.color` 再读一次，generation 应该变成 2；只 patch status 子资源则不应增加。后一种写法是下一篇的全部内容，这里先不要把 status 写进 Git。Git 里的 Widget 清单只保留 `spec`。
+
 ## 动手实验
 
 需要一个集群。没有的话：
