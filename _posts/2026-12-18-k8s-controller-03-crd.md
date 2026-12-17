@@ -106,7 +106,7 @@ structural 规则看起来像校验器的洁癖，后面会变成 Server-Side Ap
 
 因此 CRD 提交之后除了等 `Established`，还要看 conditions 里没有 `NonStructural=True`。`NamesAccepted` 也值得看一眼：plural、singular、kind 与已有资源冲突时，端点不会按你期望的名字出现。实验 2 的 jsonpath 会把这些 type 都打出来。只盯着 `Established`，会漏掉“端点起来了，但 schema 不结构完整”的情况。
 
-自定义对象的 `metadata.generation` 从 1 开始。改 `spec.color` 再读一次，generation 应该变成 2；只 patch status 子资源则不应增加。后一种写法是下一篇的全部内容，这里先不要把 status 写进 Git。Git 里的 Widget 清单只保留 `spec`。
+自定义对象的 `metadata.generation` 从 1 开始。改 `spec.color` 再读一次，generation 应该变成 2；只 patch status 子资源则不应增加。后一种写法是下一篇的全部内容，这里先不要把 status 写进 Git。Git 里的 Widget 清单只保留 `spec`。控制器和人各写各的子资源，靠的就是第 2 篇那两条 URL，而不是把整份对象来回 apply。下一次写 CRD 时，先把这份清单放进 Git，再单独考虑谁有资格写 status。
 
 ## 动手实验
 
@@ -250,6 +250,7 @@ kubectl delete crd widgets.demo.example.com --ignore-not-found
 | CRD 的 NonStructural 为 True | object 字段或数组元素缺 `type`，或 allOf 用法不满足 structural 规则 | 按 condition message 补 `type`，不要靠保留未知字段绕过 |
 | 控制器写的 status 被人的 kubectl apply 覆盖 | 没有启用 status 子资源 | 在该 version 下加 `subresources.status: {}` |
 | scope 写成 Namespace | 合法值是 `Namespaced` 或 `Cluster` | 改 CRD。已有对象的 scope 不能靠改一个单词迁移，需要新 CRD |
+| kind 能创建，但 `kubectl get widgets` 提示 not found | plural 和你敲的名字不一致，或还在等 discovery | `kubectl api-resources --api-group=demo.example.com` 看真正的 plural。CRD 的 metadata.name 必须等于这个 plural 加上组名 |
 
 ## 自测题
 
