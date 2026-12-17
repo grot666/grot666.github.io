@@ -1,0 +1,31 @@
+{% if page.series %}
+<div class="series-nav">
+  <h3>{{ page.series_title | default: page.series }}</h3>
+  <ul>
+    {% assign series_posts = site.posts | where: "series", page.series | sort: "series_order" %}
+    {% for post in series_posts %}
+      <li {% if post.url == page.url %}class="current"{% endif %}>
+        <a href="{{ post.url }}">{{ post.series_order }}. {{ post.title | remove: page.series_title | remove: " · " | strip }}</a>
+      </li>
+    {% endfor %}
+  </ul>
+  <div class="series-pager">
+    {% assign current_index = nil %}
+    {% for post in series_posts %}
+      {% if post.url == page.url %}
+        {% assign current_index = forloop.index0 %}
+      {% endif %}
+    {% endfor %}
+    {% if current_index != nil %}
+      {% assign prev_index = current_index | minus: 1 %}
+      {% assign next_index = current_index | plus: 1 %}
+      {% if prev_index >= 0 %}
+        <a href="{{ series_posts[prev_index].url }}">&larr; 上一篇</a>
+      {% endif %}
+      {% if next_index < series_posts.size %}
+        <a href="{{ series_posts[next_index].url }}">下一篇 &rarr;</a>
+      {% endif %}
+    {% endif %}
+  </div>
+</div>
+{% endif %}
