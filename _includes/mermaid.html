@@ -1,0 +1,15 @@
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<script>
+  document.addEventListener('DOMContentLoaded', function() {
+    mermaid.initialize({ startOnLoad: true, theme: 'default' });
+    // Convert ```mermaid blocks to mermaid divs if not already processed
+    document.querySelectorAll('pre code.language-mermaid, pre code.mermaid').forEach(function(block) {
+      var pre = block.parentElement;
+      var div = document.createElement('div');
+      div.className = 'mermaid';
+      div.textContent = block.textContent;
+      pre.parentElement.replaceChild(div, pre);
+    });
+    mermaid.run();
+  });
+</script>
