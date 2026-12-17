@@ -4,6 +4,7 @@ description: Circuit(回路) is a blog a blog about DevOps culture and computati
 show_downloads: false
 google_analytics:
 theme: jekyll-theme-minimal
+future: true
 github:
   zip_url: http://example.com/download.zip
   another_url: another value
