@@ -20,47 +20,47 @@ description: "字段有归属。另一个 field manager 来改同一字段时，
 
 ## 前置知识
 
-第 4 篇要求人改 spec、控制器改 status，而且不要用整对象覆盖。那条纪律在多个客户端同时写 spec 时不够用：两个人都有权改 `spec.replicas`，后一次写入会盖住前一次，Git 和控制器都觉得自己是对的。这一篇讲 API Server 如何记住“这个字段上次是谁的”。
+第 4 篇约定由人修改 spec、由控制器修改 status，并避免用整个对象覆盖已有状态。但多个客户端同时写 spec 时，仅有这项约定还不够：如果两条流程都有权修改 `spec.replicas`，后一次写入就可能覆盖前一次，而 Git 和控制器都认为自己的值是正确的。本篇介绍 API Server 如何记录“某个字段由谁管理”。
 
 ## 引子
 
-流水线用 `kubectl apply` 维护一份 ConfigMap。平台控制器也在改同一个键。第二天键的值在两个内容之间跳，Git 里的提交却没有对应改动。`kubectl get -o yaml` 能看见 `metadata.managedFields`，里面有两个 manager。没有这段信息时，你只能怪“集群不稳定”。
+假设流水线通过 `kubectl apply` 维护一份 ConfigMap，平台控制器也在修改同一个键。第二天，这个键的值开始在两个内容之间来回变化，但 Git 中没有对应提交。查看 `kubectl get -o yaml` 会发现 `metadata.managedFields` 中有两个 manager。没有这项信息时，问题很容易被笼统地归因于“集群不稳定”。
 
-Server-Side Apply 把这种跳变变成一次被拒绝的请求。冲突是一种状态错误：Apply 试图修改另一个 manager 也声称在管理的字段。请求失败，字段保持原样，直到有人用 `--force-conflicts` 明确夺走所有权，或者改去写一个对方没声明的字段。
+Server-Side Apply 会让这种来回覆盖变成一次明确的冲突拒绝：Apply 试图修改另一个 manager 声明管理的字段。请求失败后，字段值保持不变；只有使用 `--force-conflicts` 明确转移所有权，或者改为写入对方没有声明的字段，请求才能继续。
 
 ## 正文
 
 ### manager 是流程，不是账号
 
-文档把 manager 定义成修改对象的一条不同的工作流。Server-Side Apply 必须带 `fieldManager` 查询参数。不是 Apply 的普通更新，则可能从 User-Agent 推断。kubectl 里这个名字来自 `--field-manager`。不写的话，kubectl 会用自己的默认名字。两个流水线若都用默认名字，API Server 会把它们当成同一个 manager，冲突检测就废了。
+文档将 manager 定义为一条修改对象的工作流。Server-Side Apply 必须带 `fieldManager` 查询参数；普通更新虽然不是 Apply，也可能从 User-Agent 推断 manager。kubectl 中，这个名称通过 `--field-manager` 指定；如果不传，kubectl 会使用默认名称。如果两条流水线都使用默认值，API Server 会把它们视为同一个 manager，冲突检测也就失去作用。
 
-名字应该区分流程：`gitops-prod`、`scale-controller`，而不是区分某一次请求。同一条流水线反复 Apply，manager 名字保持不变，它才能在自己拥有的字段上继续改，而不会和自己冲突。
+manager 名称应区分工作流，例如 `gitops-prod`、`scale-controller`，而不是区分某一次具体请求。同一条流水线每次 Apply 都应使用固定名称，这样它才能继续修改自己拥有的字段，而不会被识别成另一个写入者。
 
-管理信息存在对象的 `.metadata.managedFields`。文档的提醒是：这个字段由 API Server 维护，应当避免手工更新。用普通 update 或不用 Server-Side Apply 的 patch 确实可能改到它，但文档把这种做法标成强烈不建议，只在记录已经不一致时才值得考虑，而正常操作下不该出现那种不一致。你把它写进 Git，下一次 Apply 仍按服务端记录判断冲突。
+字段归属信息保存在 `.metadata.managedFields` 中。该字段由 API Server 维护，不应手工更新。普通 update 或非 Server-Side Apply 的 patch 确实可能改动它，但文档强烈不建议这样做，只有在服务端记录已经不一致时才可能需要干预。即使把 `managedFields` 写进 Git，下一次 Apply 仍会依据 API Server 中的记录判断冲突。
 
-一条管理记录里要看的不只是名字。文档给出的结构包括 `manager`、`operation`、`apiVersion`、`fieldsType: FieldsV1`，以及 `fieldsV1` 里的字段集合。`operation` 只有两种：最后一次改这些字段的请求若是 Server-Side Apply patch，则为 `Apply`；否则是 `Update`。`kubectl edit`、`kubectl patch` 这类普通写入会落成 `Update`，manager 往往从 User-Agent 推断，而不是你在 `--field-manager` 里起的名字。排障时先分开这两种 operation，再决定该找哪条流水线。
+排查时不能只看 manager 名称。一条管理记录还包括 `manager`、`operation`、`apiVersion`、`fieldsType: FieldsV1`，以及 `fieldsV1` 中的字段集合。`operation` 只有两种：如果最后一次修改这些字段的请求是 Server-Side Apply patch，值为 `Apply`；否则为 `Update`。`kubectl edit`、`kubectl patch` 等普通写入通常记为 `Update`，其 manager 往往根据 User-Agent 推断，并不是 `--field-manager` 指定的名称。应先区分这两种 operation，再定位对应工作流。
 
 ### 冲突只发生在双方都声称拥有、且值不同的字段
 
-文档的判定很具体：值不同、并且属于另一个 manager 的字段，才会冲突。两个 Apply 把同一个字段写成同一个值，他们共享这个字段的所有权。之后任何一方再改这个共享字段，都会冲突。所以“两个客户端都在更新对象”不等于冲突。一个只写 `data.color`，一个只写 `data.count`，可以共存。两边都写 `data.color: blue`，也可以共存，直到有人把 blue 改成别的。
+文档对冲突的判断很明确：只有当字段值不同，而且该字段由另一个 manager 管理时，才会产生冲突。如果两个 Apply 将同一字段写成相同值，它们会共享该字段的所有权；之后任意一方若要改变这个值，就会冲突。因此，“两个客户端都在更新对象”不代表一定冲突：一个只写 `data.color`、另一个只写 `data.count`，可以和平共存；双方都写 `data.color: blue` 也可以，直到有人尝试把 blue 改成其他值。
 
-共享所有权解释了“昨天不报错、今天突然 409”的情况。两边清单曾经一致，Git 只改了一边，另一边仍是旧值，下一次 Apply 才爆。实验里 alice 写 blue、bob 写 red，值不同，所以第二条在不带 force 时失败。
+共享所有权也解释了为什么可能“昨天不报错，今天突然出现 409”：此前双方清单中的值一致，随后 Git 只修改了一边，另一边仍保留旧值，于是下一次 Apply 产生冲突。实验中 alice 写 blue、bob 写 red，二者值不同，所以第二条请求在未启用 force 时会失败。
 
-kubectl 在冲突时用 `--force-conflicts`，对应 API 的 `force=true`。文档的说法是：若覆盖是有意的（或 Apply 的一方是控制器这类自动化流程），把 force 打开再请求一次，于是你成为该字段的唯一 manager。它不是默认，也不该写进每条给人用的流水线。强制之后，对方的下一次 Apply 会反过来和你冲突。所有权转移了，争用还在。
+kubectl 使用 `--force-conflicts` 处理冲突，对应 API 的 `force=true`。如果覆盖是有意为之，或 Apply 发起方是无法停下来等待人工处理的控制器，就可以重新发送 force 请求，使当前 manager 成为该字段的唯一管理者。force 不是默认行为，也不应添加到面向人工的每条流水线中。强制转移后，对方的下一次 Apply 反而会与当前 manager 冲突；所有权变了，争用并没有消失。
 
-第 4 篇的 generation 仍按 spec 变化。冲突被拒绝时，spec 没变，generation 也不该变。不要把 HTTP 409 理解成“写了一半”。
+generation 仍按第 4 篇介绍的规则随 spec 变化。冲突请求被拒绝时，spec 没有改变，generation 也不应递增。HTTP 409 不表示“只写入了一部分”，而是整个 Apply 没有生效。
 
 文档对控制器另有一句，和对人的流水线相反：控制器应当对自己拥有并管理的对象始终 force conflicts，因为它们通常无法停下来等人处理冲突。人提交的 Git 应当在冲突时失败，让人去看 `managedFields`。控制器如果在自己负责的 status 上被挡住又不告警，条件会停在旧的 observedGeneration。
 
 ### 清单里拿掉的字段，只有没人共有时才删
 
-后续 Apply 不再包含某个字段时，Server-Side Apply 会看还有没有别的 manager 拥有它。没有别人，字段从线上对象删掉，若有默认值则回到默认值。有别人，你这次只是放弃自己的所有权，值留在对方手里。所以“我从 YAML 里删了键，线上一定消失”只在你是唯一所有者时成立。
+后续 Apply 不再包含某个字段时，Server-Side Apply 会检查是否还有其他 manager 管理它。如果没有，字段会从线上对象中删除；若该字段有默认值，则恢复为默认值。如果仍有其他 manager，这次 Apply 只会放弃当前 manager 的所有权，字段值继续由对方管理。因此，“从 YAML 中删除键，线上对象就一定删除它”只在当前 manager 是唯一所有者时成立。
 
 这和 client-side apply 不是同一条路径。client-side 问的是“上次文件里有、这次没有”。server-side 问的是“还有没有别的 manager 声明这个字段”。
 
 ### 有的结构只能整块交接
 
-文档区分 atomic 和 granular。granular 的 map 允许不同 manager 各改各的键。atomic 表示整个 map 只能由一个 manager 整块替换。列表也一样：标成 atomic 时合并是整表替换，同一时刻一个 manager 拥有整张表；标成 set 或 map 时，不同 manager 可以各管条目。实验 1 若能让 color 和 count 分属两人，说明这份 ConfigMap 的 `data` 在你这个版本上是按键划分的。不要把同一次观察套到 conditions 或其他类型上。
+文档将字段结构分为 atomic 和 granular。granular map 允许不同 manager 分别修改不同键；atomic map 则必须由一个 manager 整块替换。列表也类似：标为 atomic 时，整个列表作为一块被替换，同一时刻只能由一个 manager 管理；标为 set 或 map 时，不同 manager 可以分别管理其中的条目。如果实验 1 中 color 和 count 能分别由不同 manager 管理，说明当前版本的 ConfigMap `data` 按键划分。这个结论不能直接套用到 conditions 或其他类型。
 
 因此所有权的粒度由类型定义，不由你这次 patch 里写了几个键决定。文档还提醒不要把类型从 atomic 改成 map、set 或 granular：改之前按整块记下的所有权，改完后不会因此产生你以为会有的冲突。
 
@@ -85,11 +85,11 @@ Server-Side Apply 文档直接对比了两者：相对 kubectl 管理的 last-ap
 | 删除文件里的键 | 靠注解发现“上次有、这次没有” | 靠该 manager 不再声明这个字段 |
 | 大对象 | 注解里要再存一整份配置 | 不把整份对象再抄进注解 |
 
-### 注解有上限，大 CRD 会先死在 client-side apply
+### 注解有上限，过大的 CRD 可能先被 client-side apply 拒绝
 
-last-applied 注解是 `metadata.annotations` 的一项。注解整体过大时，API Server 会拒绝对象。公开讨论里常见的校验句是 `metadata.annotations: Too long: must have at most 262144 bytes`。这不是 Server-Side Apply 文档里的句子。本篇不把它写成规范原文。实验给出制造方法：对一份很大的 CRD 做 **不带** `--server-side` 的 apply。若失败信息提到 annotations 太长，和 262144 这个上限对照；若文本不同，把你集群的原文记下来，不要改成本篇的句子。
+last-applied 是 `metadata.annotations` 中的一项。如果注解整体过大，API Server 会拒绝对象。公开讨论中常见的报错是 `metadata.annotations: Too long: must have at most 262144 bytes`，但这句话并非 Server-Side Apply 文档的原文，本篇不将其表述为规范文本。实验方法是：对一份很大的 CRD 执行 **不带** `--server-side` 的 apply。如果报错指出 annotations 过长，可与 262144 字节的限制对照；如果实际文本不同，就记录当前集群返回的原文，不要强行改成本篇中的示例。
 
-同一份 CRD 改用 `kubectl apply --server-side --field-manager=crd-install` 再试。Server-Side Apply 不依赖那条会膨胀的注解，很多“client-side apply 写不进去的 CRD”因此可以写进去。若 server-side 也失败，原因就不是这条注解，去看 schema 和 NonStructural，那是第 3 篇的问题。
+随后，将同一份 CRD 改用 `kubectl apply --server-side --field-manager=crd-install` 执行。Server-Side Apply 不依赖会膨胀的 last-applied 注解，因此许多 client-side apply 无法写入的 CRD 可以通过这种方式提交。如果 Server-Side Apply 仍然失败，就不是这条注解导致的，应检查 schema 与 NonStructural；这属于第 3 篇讨论的问题。
 
 ```mermaid
 flowchart TD
@@ -103,7 +103,7 @@ flowchart TD
   G -->|否或 force| I[写入并更新 managedFields]
 ```
 
-左边死在对象大小，右边死在所有权。两种失败不要用同一个“apply 不行”概括。
+左边失败在对象大小，右边失败在字段所有权。不要把两者笼统概括成“apply 失败”。
 
 ## 动手实验
 
@@ -111,7 +111,7 @@ flowchart TD
 kind create cluster --name controller-demo 2>/dev/null || true
 ```
 
-准备两份只有一个键不同的 ConfigMap。存成 `cm-a.yaml` 和 `cm-b.yaml`。
+准备两份仅有一个键值不同的 ConfigMap，并分别保存为 `cm-a.yaml` 和 `cm-b.yaml`。
 
 ```yaml
 apiVersion: v1
@@ -151,7 +151,7 @@ kubectl apply --server-side --field-manager=bob -f cm-b.yaml
 kubectl get cm owned -o jsonpath='{.data.color}{"\n"}'
 ```
 
-预期：apply 失败，输出里能看到 conflict，以及字段 `data.color` 和 manager `alice`。随后的 get 仍应读到 blue。count 保持上一步的值。冲突会拒绝整次请求，不是只丢掉冲突键、其余照写。若你看到的错误文本和这里不同，以集群输出为准。
+预期：Apply 失败，输出中包含 conflict、字段 `data.color` 和 manager `alice`。随后执行 get 仍应得到 blue，count 保持上一步的值。冲突会导致整个请求被拒绝，而不是只丢弃冲突字段、继续写入其他内容。如果实际错误文本不同，应以集群输出为准。
 
 然后强制：
 
@@ -165,7 +165,7 @@ kubectl get cm owned -o jsonpath='{range .metadata.managedFields[*]}{.manager}={
 
 ### 实验 2：client-side 的注解
 
-换一个名字，避免和实验 1 的 manager 搅在一起。
+换一个对象名称，避免与实验 1 的 manager 混在一起。
 
 ```bash
 kubectl create configmap plain --from-literal=k=v --dry-run=client -o yaml | kubectl apply -f -
@@ -179,11 +179,11 @@ kubectl apply --server-side --field-manager=ssa -f cm-a.yaml
 kubectl get cm owned -o jsonpath='{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}{"\n"}'
 ```
 
-若实验 1 已经用 server-side 创建了 `owned`，这条注解应该为空。client-side 才会写它。不要对同一个对象先 client-side 再 server-side 来做这个对照，否则旧注解可能还留着，结论会脏。
+如果实验 1 已经通过 Server-Side Apply 创建了 `owned`，这条注解应为空，因为只有 client-side apply 会写入它。不要在同一个对象上先执行 client-side、再执行 Server-Side Apply 来做对照，否则旧注解可能仍然存在，影响结论。
 
 ### 实验 3：大对象，需验证
 
-选一份字段很多的 CRD，或把实验用的 CRD schema 用无意义的 `description` 撑大，使 YAML 明显超过几百 KB。先：
+选择一份字段很多的 CRD，或者在实验 CRD 的 schema 中加入无实际意义的 `description`，把 YAML 扩充到明显超过几百 KB。先执行：
 
 ```bash
 kubectl apply -f huge-crd.yaml

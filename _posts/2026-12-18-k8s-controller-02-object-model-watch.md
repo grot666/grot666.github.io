@@ -13,29 +13,29 @@ description: "拆开一个对象的 metadata，分清 uid、resourceVersion 和 
 ## 学习目标
 
 - 能在一份对象 JSON 里指出 `spec`、`status`、`metadata.uid`、`metadata.resourceVersion`、`metadata.generation` 各自回答的问题。
-- 能解释为什么客户端必须把 `resourceVersion` 当成不透明字符串，不能拿它做大小比较以外的解析，也不能自己造一个。
+- 能解释为什么客户端必须将 `resourceVersion` 当作不透明字符串，除了比较新旧之外不能做其他解析，也不能自行构造。
 - 能描述 list 然后 watch 的顺序，以及 HTTP 410 之后客户端应该做什么。
 - 能用 `kubectl get --raw` 和 `kubectl -v=8` 看到一次真实的 GET / watch，而不是只看表格输出。
 
 ## 前置知识
 
-上一篇区分了期望状态和实际状态，并用 ReplicaSet 说明控制器按当前水位 reconcile。这一篇回答它“看见变化”的那条通道：对象长什么样，API Server 怎么把变化送出来。
+上一篇区分了期望状态与实际状态，并通过 ReplicaSet 说明控制器如何根据当前状态进行 reconcile。这一篇继续回答它“如何发现变化”：对象是什么形状的，API Server 又如何把变化通知给控制器。
 
 版本仍以 Kubernetes 1.36、1.37 和写作时的 1.38.0 为范围。Pod 的 `metadata.generation` 有一段专门的历史，下面会单独写，不要把它和 Deployment 的 generation 混成同一句话。
 
 ## 引子
 
-`kubectl get deploy nginx` 只给你一张表。控制器看不到这张表。它看到的是 API Server 里的一份对象，外加一条可能中断的 watch 流。
+`kubectl get deploy nginx` 只显示一张整理后的表格。控制器看到的并不是这张表，而是 API Server 中的对象，以及一条可能中断的 watch 数据流。
 
-排障时最容易混的三串数字是 `uid`、`resourceVersion`、`generation`。三个都会变或看起来像计数器，但只有一个表示“期望被改过一版”。把它们看反，就会把一次 status 刷新误判成用户改了副本数，或者在缓存过期之后还相信本地的列表。
+排障时，最容易混淆的是 `uid`、`resourceVersion` 和 `generation`。它们都可能变化，外观看起来也像计数器，但只有一个表示“期望状态已经更新到下一版”。如果把含义弄反，可能把一次 status 刷新误判成用户修改了副本数，甚至在缓存过期后仍相信本地列表。
 
 ## 正文
 
 ### 一份对象里实际有什么
 
-打开一个 Deployment，顶层是 `apiVersion`、`kind`、`metadata`、`spec`、`status`。`spec` 是你写的期望，`status` 是系统写的当前状态。这一点上一篇已经用官方对象文档对齐过。
+打开一个 Deployment，可以看到顶层包含 `apiVersion`、`kind`、`metadata`、`spec` 和 `status`。其中，`spec` 是你声明的期望状态，`status` 是系统记录的当前状态，这一点上一篇已经根据官方对象文档说明过。
 
-`metadata` 不是“一些标签”的统称。和控制器判断有关的至少有三个字段，定义都在 [ObjectMeta](https://kubernetes.io/docs/reference/kubernetes-api/definitions/object-meta-v1-meta/)：
+`metadata` 并不是“若干标签”的泛称。与控制器判断密切相关的至少有三个字段，它们的定义都能在 [ObjectMeta](https://kubernetes.io/docs/reference/kubernetes-api/definitions/object-meta-v1-meta/) 中找到：
 
 | 字段 | 官方定义在回答什么 | 谁可以改 |
 |---|---|---|
@@ -43,30 +43,30 @@ description: "拆开一个对象的 metadata，分清 uid、resourceVersion 和 
 | `resourceVersion` | 表示这个对象内部版本的不透明值。客户端用它发现对象变了，也用它做乐观并发、以及 watch | 系统，只读。必须原样送回服务端 |
 | `generation` | 表示期望状态某一版的序号 | 系统，只读 |
 
-三个字段的变化节奏不同。
+这三个字段的变化时机不同。
 
-- 改对象的任何持久化内容，`resourceVersion` 都会前进。它是 etcd 里这条记录的版本，不是“用户意图第几版”。官方 API 概念文档写明：每个对象都有 `resourceVersion`，表示该资源在底层存储里的版本；同一资源类型上，这些字符串可以按单调递增的整数来排序，但客户端仍应把值本身当作不透明的。
-- `uid` 在对象的一生里不变。对象被删除再重建，新对象是新的 `uid`。控制器如果按名字缓存、却不看 `uid`，会把两个同名对象当成同一个。
+- 只要对象的持久化内容发生变化，`resourceVersion` 就会更新。它表示 etcd 中这条记录的版本，而不是“用户意图的第几个版本”。官方 API 概念文档指出，每个对象都有 `resourceVersion`，用于表示资源在底层存储中的版本；对于同一资源类型，这些字符串可以作为单调递增的整数排序，但客户端仍应把它们视为不透明值。
+- `uid` 在对象的整个生命周期内保持不变。对象被删除后再重建，新对象会获得新的 `uid`。如果控制器只按名称缓存而不检查 `uid`，就可能把先后出现的两个同名对象当成同一个对象。
 - `generation` 跟踪的是期望，不是每一次 status 心跳。
 
-自定义资源上，这条规则写在 CRD 文档的 Subresources 一节：除了对 `.metadata` 或 `.status` 的修改，其他修改都会让 `.metadata.generation` 增加。也就是说，改 spec 会增加 generation；只改 status，或者只改标签、注解这类 metadata，不会。内置的 Deployment 在实验里遵循同一现象。本篇用实验确认，不把 CRD 文档的句子直接说成“所有内置类型的源码注释”。
+在自定义资源中，这条规则写在 CRD 文档的 Subresources 一节：除 `.metadata` 或 `.status` 外，其他修改都会让 `.metadata.generation` 增加。也就是说，修改 spec 会增加 generation；只修改 status、标签或注解等 metadata 不会增加。内置 Deployment 在实验中也表现出相同规律。本文通过实验确认这一点，不把 CRD 文档中的描述直接当作所有内置类型的源码行为。
 
-Pod 是例外，而且例外已经被补上。KEP-5067 在 1.35 标为 stable。KEP 写的实现是：新建 Pod 时 API Server 把 `metadata.generation` 设为 1；PodSpec 的更新把它加 1。在这之前，Pod 的 generation 并不随 spec 更新而增加，控制器无法单靠这个字段确认 kubelet 有没有处理最新的 Pod spec。1.36 到 1.38 都晚于 1.35，kind 若在这个范围内，Pod 的 generation 应当可用。若你的节点镜像更老，先看 `kubectl version`，不要假设 Pod 和 Deployment 一样。
+Pod 曾是一个例外，这一点后来已经补齐。KEP-5067 在 1.35 版本标为 stable。按 KEP 的实现，新建 Pod 时 API Server 将 `metadata.generation` 设为 1，每次更新 PodSpec 时再加 1。在此之前，Pod 的 generation 不会随 spec 更新而变化，控制器无法仅凭这个字段判断 kubelet 是否已处理最新的 Pod spec。1.36 到 1.38 都晚于 1.35，因此这个版本范围内的 kind 集群应支持 Pod generation。如果节点镜像更旧，请先运行 `kubectl version`，不要想当然地认为 Pod 与 Deployment 的行为完全相同。
 
 ### status 是另一条 URL
 
-很多资源把 status 做成 subresource（子资源）。CRD 文档对自定义资源写得很直白：
+许多资源将 status 实现为 subresource（子资源）。CRD 文档对自定义资源的说明很直接：
 
-- 向 `/status` 发 PUT，只看 status 那一段，对象其他部分的改动被忽略。
-- 向资源本身发 PUT、POST、PATCH，对 status 的改动被忽略。
+- 向 `/status` 发送 PUT 时，服务端只处理 status；对象其他部分的修改会被忽略。
+- 向资源本身发送 PUT、POST 或 PATCH 时，服务端会忽略对 status 的修改。
 
-所以“我 patch 了整个对象，为什么 status 没写上”常常不是权限问题，而是打错了 URL。读 status 仍然走对象本身的 GET，写 status 要走子资源。第 4 篇会用 `kubectl patch --subresource=status` 扮演控制器。这一篇只需要知道：子资源是同一对象的另一条端点，不是另一个对象。
+因此，“我 patch 了整个对象，为什么 status 没有更新”通常并非权限问题，而是请求地址不对。读取 status 仍通过对象本身的 GET；更新 status 则要访问子资源。第 4 篇会用 `kubectl patch --subresource=status` 模拟控制器操作。这里先记住：子资源仍属于同一个对象，只是暴露在另一条端点上。
 
 ### list，然后从那个 resourceVersion 开始 watch
 
-官方文档把 watch 定义成跟踪变化的流，用来高效发现变更。做法是：先 list（或 get）拿到当前集合和其中的 `resourceVersion`，再带着这个 `resourceVersion` 去 watch。watch 返回的是这个版本**之后**发生的 create、delete、update。这样客户端不会在“先看一眼”和“开始订阅”之间漏事件。
+官方文档把 watch 定义为用于追踪变化的数据流，可以高效地发现资源变更。客户端先通过 list（或 get）取得当前集合及 `resourceVersion`，再使用这个版本发起 watch。随后返回的是该版本**之后**发生的 create、delete 和 update，避免客户端在“读取当前状态”和“开始订阅”之间遗漏事件。
 
-断开之后有两条路：从最后收到的 `resourceVersion` 重新 watch；或者重新 list，再从头订阅。client-go 里干这件事的类型叫 Reflector，位于 `k8s.io/client-go/tools/cache`。v0.38.0 里 `ListAndWatchWithContext` 的注释写的就是这个顺序：先列出全部对象并取得调用当时的 resourceVersion，再用它去 watch。
+连接断开后，客户端可以从最后收到的 `resourceVersion` 重新 watch，或者重新 list 后再开始订阅。client-go 中负责这项工作的是 `k8s.io/client-go/tools/cache` 包里的 Reflector。v0.38.0 的 `ListAndWatchWithContext` 注释也明确了顺序：先列出全部对象，取得调用当时的 resourceVersion，再基于它发起 watch。
 
 ```mermaid
 sequenceDiagram
@@ -82,28 +82,28 @@ sequenceDiagram
   C->>A: 清空本地缓存，重新 LIST
 ```
 
-图里最后一步不是“重试同一个 watch”。版本没了，就得重新 list。
+图中的最后一步不是“重试同一个 watch”。旧版本已经失效，只能重新 list。
 
 ### 410 Gone 不是网络故障
 
-API Server 不会永远保留所有旧的 resourceVersion。客户端请求的版本比服务端还留着的更老时，服务端可以返回 HTTP 410 Gone。文档要求客户端必须能处理：认出 410，清掉本地缓存，重新 get 或 list，再用新返回的 resourceVersion 开始 watch。
+API Server 不会无限期保留所有旧的 resourceVersion。如果客户端请求的版本早于服务端仍保存的最早版本，服务端可能返回 HTTP 410 Gone。客户端必须识别 410、清空本地缓存，重新执行 get 或 list，再用新返回的 resourceVersion 建立 watch。
 
 client-go v0.38.0 的 `isExpiredError` 把 `ResourceExpired` 和 `Gone` 都当成这种情况。注释里还写了历史包袱：1.17 及更早对 410 的 Reason 不统一，1.18 之后服务端固定用 Expired。你在 1.36 以上的集群上看到的是 Expired 这一支，但客户端仍然兼容 Gone。
 
-kind 刚建好时，历史很短，用一个很小的 resourceVersion 去 watch **不一定** 得到 410，那个版本可能还在。本篇不把 410 写成必现实验。要观察它，需要一个已经发生过 compaction 的集群；判断标准是响应码，不是某条固定的错误文本。
+刚创建的 kind 集群历史较短，使用很小的 resourceVersion 发起 watch **不一定**会得到 410，因为这个版本可能仍然存在。因此本文不把 410 作为必现实验。要观察它，需要集群已经发生过 compaction；判断依据应是响应码，而不是某段固定的错误文本。
 
-list 本身也会 410。带 `limit` 的 list 会返回 continue token，token 里编码了 resourceVersion 和续传位置。token 里的 resourceVersion 不可用时，服务端同样回 410。官方说明是：客户端若需要一份一致的列表，必须丢掉 continue、从头 list；否则可以用 410 里带的新 token 接着要，但那份列表不再和第一页处于同一次快照。
+list 请求也可能返回 410。带 `limit` 的 list 会返回 continue token，其中编码了 resourceVersion 和续读位置。如果 token 中的 resourceVersion 已不可用，服务端同样返回 410。官方说明指出：若客户端需要一份一致的列表，就必须丢弃 continue 并从头 list；也可以使用 410 响应中的新 token 继续读取，但随后得到的列表已经不再与第一页处于同一个快照。
 
 ### informer 在 watch 之上又做了什么
 
-Reflector 解决的是“列表和流”。控制器通常不直接解析 watch 的每一行，而是通过 informer：本地有一份按 key 索引的缓存，watch 事件更新缓存，业务代码从缓存读，并用工作队列触发 reconcile。
+Reflector 负责完成“列出对象和持续接收变化”。控制器通常不直接逐行解析 watch，而是通过 informer 使用一份按 key 索引的本地缓存；watch 事件负责更新缓存，业务代码从缓存读取对象，并通过工作队列触发 reconcile。
 
-这带来两个和排障有关的后果。
+这会带来两个与排障直接相关的结果。
 
-1. 控制器“现在看到的”可能略落后于 API Server。缓存追上之前，reconcile 用的是旧对象。
+1. 控制器“此刻看到的状态”可能略微落后于 API Server；在缓存追上之前，reconcile 使用的仍是旧对象。
 2. 410 如果没被正确处理，缓存会停在过期快照上，控制器仍根据这份快照做事。表现不是连接报错，而是决策过时。
 
-第 1 篇说控制器要按当前状态幂等。这一篇补上前提：那个“当前”必须来自一次成功的重新 list，而不是一条已经 410 的 watch。
+第 1 篇提到控制器应根据当前状态进行幂等操作。这一篇补充了前提：这里的“当前状态”必须来自一次成功的重新 list，而不能来自已经返回 410、无法再继续使用的 watch。
 
 ## 动手实验
 

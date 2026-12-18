@@ -19,21 +19,21 @@ description: "写一份带 structural schema 和 status 子资源的 CRD，并�
 
 ## 前置知识
 
-上一篇看过内置 Deployment 的对象形状，以及 status 子资源是另一条 URL。这一篇用同一套对象模型登记一个你自己的资源类型。还没有控制器。控制器要到第 8 篇才写。这里只让 API Server 接受并校验这种对象。
+上一篇分析了内置 Deployment 的对象结构，也说明了 status 子资源使用另一条 URL。这一篇将沿用同一套对象模型，注册一个自定义资源类型。目前还不涉及控制器；控制器要到第 8 篇才会实现。本文只让 API Server 接受并校验这种对象。
 
 ## 引子
 
-GitOps 仓库里多了一个 `kind: Widget`。流水线在 CRD 和 CR 同一次 apply 里提交，CR 报 `the server could not find the requested resource`。过几秒重试又成功了。
+假设 GitOps 仓库中新增了一个 `kind: Widget`。流水线一次 apply 同时提交 CRD 和 CR，CR 却返回 `the server could not find the requested resource`；几秒后重试，操作又成功了。
 
-这不是 CR 的 schema 写错。CRD 对象先被存下来，服务这个 group/version 的 HTTP 端点要等 CRD 进入 `Established` 之后才出现。官方文档写的是：端点创建可能要几秒；`Established` 变为 True 且处理代码观察到之后，端点才开始服务。可靠的判断方法是观察 API Server 的 discovery 里是否已经出现这个资源。
+这并不代表 CR 的 schema 有错。CRD 对象可以先写入存储，但服务这个 group/version 的 HTTP 端点要等 CRD 进入 `Established` 后才会出现。官方文档指出，端点创建可能需要几秒，只有 `Established` 变为 True 并被处理代码观察到后，端点才会开始服务。最可靠的检查方式，是查看 API Server 的 discovery 中是否已经出现该资源。
 
 ## 正文
 
 ### CRD 登记的是资源，不是控制器
 
-CustomResourceDefinition 本身是集群级对象，没有命名空间。它声明的自定义对象可以是命名空间级，也可以是集群级，由 `spec.scope` 决定：`Namespaced` 或 `Cluster`。删除命名空间时，其中的命名空间级自定义对象一并删除。这和内置对象一样。
+CustomResourceDefinition 本身是集群级对象，不属于任何命名空间。它所定义的自定义对象可以是命名空间级或集群级，具体由 `spec.scope` 的 `Namespaced` 或 `Cluster` 决定。删除命名空间时，其中的命名空间级自定义对象也会一起删除，这一点与内置对象一致。
 
-一份最小 CRD 要回答四件事：
+一份最小可用的 CRD 需要明确四类信息：
 
 | 字段 | 作用 |
 |---|---|
@@ -42,21 +42,21 @@ CustomResourceDefinition 本身是集群级对象，没有命名空间。它声�
 | `spec.scope` | 自定义对象是 Namespaced 还是 Cluster |
 | `spec.versions[]` | 这个组下提供哪些版本。`served: true` 的版本可以被请求；恰好一个 `storage: true` 的版本是写入 etcd 的编码 |
 
-本篇只用一个 `v1`，同时 `served` 和 `storage`。多版本时，对象按当时的 storage version 落盘；storage version 改变后，旧对象不会被自动转换，只有新建或更新才写成新的 storage version。读的时候按 URL 里的版本要数据，API Server 在需要时做转换。转换策略（`None` 或 Webhook）是版本化文档的主题。没有第二个版本时，不要空写一个 webhook conversion。
+本文只定义一个 `v1` 版本，并让它同时作为 `served` 和 `storage` 版本。在多版本场景中，对象会按照当时的 storage version 写入；storage version 变更后，已有对象不会自动转换，只有新建或再次更新的对象才会使用新的 storage version。读取时，客户端通过 URL 中的版本请求数据，API Server 会在需要时执行转换。转换策略（`None` 或 Webhook）属于版本化配置的内容；没有第二个版本时，不要凭空配置 webhook conversion。
 
 ### structural schema：没有 type 的字段不算数
 
-CRD 使用 OpenAPI v3 校验 schema。Kubernetes 还要求它是 structural schema。文档的要求可以收成三条日常用得上的：
+CRD 使用 OpenAPI v3 schema 做校验，Kubernetes 还要求 schema 满足 structural schema 约束。日常开发中，最需要记住以下三条：
 
 1. 根、object 的每个声明过的字段、array 的元素，都要有非空的 `type`。例外是标了 `x-kubernetes-int-or-string: true` 或 `x-kubernetes-preserve-unknown-fields: true` 的节点。
 2. 出现在 `allOf` / `anyOf` / `oneOf` / `not` 里的字段，在这些逻辑组合之外也要声明一次。
 3. 若 schema 里写了 `metadata`，只允许限制 `metadata.name` 和 `metadata.generateName`。
 
-违反这些规则会记在 CRD 的 `NonStructural` condition 上，而不是在你提交 CR 时才含糊地失败。所以 CRD apply 成功只说明 CRD 对象被接受了，还要再看 conditions。
+违反这些规则会在 CRD 上产生 `NonStructural` condition，而不是等到提交 CR 时才给出含糊的错误。因此，CRD apply 成功只代表对象已被接收，还需要继续检查 conditions。
 
-默认情况下，schema 里没声明的字段会被裁掉（pruning），所有版本都如此。想在某棵子树上保留未知字段，把 `x-kubernetes-preserve-unknown-fields: true` 标在那个节点上。文档里的例子是一个 `json` 字段：标了之后它可以存任意 JSON。如果同时写了 `type: object` 和部分 `properties`，声明过的子树恢复裁剪，没声明的兄弟字段仍保留。
+默认情况下，schema 中未声明的字段会在所有版本中被裁剪（pruning）。若希望在某棵子树中保留未知字段，可以在对应节点设置 `x-kubernetes-preserve-unknown-fields: true`。文档以 `json` 字段为例：设置后，该字段可以存放任意 JSON。如果同时声明 `type: object` 和部分 `properties`，这些已声明的子树仍会正常裁剪，未声明的同级兄弟字段则继续保留。
 
-这不是“把校验关掉”。标了 preserve 的节点仍受你写明的 `type` 约束。它只决定未声明的键会不会被 API Server 扔掉。控制器如果依赖一个没写进 schema 的字段，这个字段会在写入时消失，reconcile 永远看不到它。
+这并不等于“关闭校验”。标记了 preserve 的节点仍受已声明 `type` 的约束；该选项只决定 API Server 是否保留未声明的键。如果控制器依赖某个没有写进 schema 的字段，该字段可能在写入时被删除，reconcile 将永远看不到它。
 
 ### status 子资源把两条写入分开
 
@@ -69,7 +69,7 @@ CRD 使用 OpenAPI v3 校验 schema。Kubernetes 还要求它是 structural sche
 
 ### Established 是端点，不是 etcd 里有这份 CRD
 
-CRD 写入成功和 REST 路径可调用是两件事。文档把顺序说成：可能要几秒；`Established` 为 True 并且被处理代码观察到之后，端点才开始服务。因此“创建 CRD 后立刻 apply CR”是一个应当失败的实验，不是脚本写得不够快。
+CRD 写入成功，并不代表 REST 路径已经可用。文档说明，这个过程可能需要几秒；只有 `Established` 为 True 并被处理代码观察到后，端点才会开始服务。因此，“创建 CRD 后立即 apply CR”可能失败，这不是脚本运行得不够快，而是资源端点尚未就绪。
 
 `kubectl wait --for=condition=Established` 等的就是这个 condition。等 discovery 里出现该资源是文档认为可靠的办法；`kubectl wait` 是在等 CRD 对象上的 condition，和 discovery 缓存刷新仍可能有极短的间隙。实验里如果 wait 已经成功、第一次 apply CR 仍报 not found，再立即重试一次。若持续失败，看的是 CRD 的其他 condition，而不是再等同一个 Established。
 
@@ -82,31 +82,31 @@ flowchart LR
   E --> F[apply CR：按 schema 校验并裁剪]
 ```
 
-图里失败发生在端点出现之前。schema 校验发生在端点出现之后。两种错误信息不要混在一份排障记录里。
+图中，资源不存在的失败发生在端点出现之前；schema 校验则发生在端点可用之后。排障时不要把这两类错误混为一谈。
 
 ### 多版本只改 apiVersion，不会把旧对象重写一遍
 
-只有一个版本时，上面的 CRD 就够了。一旦 `spec.versions` 里有两个 served 版本，就要面对存储和转换。
+只有一个版本时，上述 CRD 已经足够。一旦 `spec.versions` 中包含两个 served 版本，就需要考虑存储版本和格式转换。
 
-版本化文档写明：对象写入时，按当时的 storage version 存进 etcd。之后如果把 storage version 换成另一个版本，已经存着的对象不会被自动转换。只有新建或再次更新的对象，才会写成新的 storage version。一个对象在任意时刻只以一个 storage version 编码。从未当过 storage version 的版本里，不会有对象。
+版本化文档指出，对象写入时会按照当时的 storage version 保存到 etcd。如果之后把 storage version 切换到另一个版本，已有对象不会自动转换；只有新建或再次更新的对象才会按新的 storage version 写入。任一对象在某一时刻只会使用一个 storage version 编码，未曾被指定为 storage version 的版本中不会存有对象。
 
-转换策略有两类。`None` 假定各版本 schema 相同，只把自定义对象的 `apiVersion` 改成被请求的那个版本，并可能按 schema 裁剪未知字段。schema 真的不一样时要用 Webhook，由外部服务做转换。没有 webhook 却把策略写成 Webhook，读旧对象会失败。本系列第 8 篇只用一个版本，避免在还没写控制器时引入转换服务。
+转换策略分为两类。`None` 假定各版本的 schema 相同，只把自定义对象的 `apiVersion` 改为客户端请求的版本，并可能依据 schema 裁剪未知字段；如果 schema 确实不同，就需要使用 Webhook，由外部服务执行转换。如果只把策略设为 Webhook，却没有相应服务，读取旧对象就会失败。本系列第 8 篇只使用一个版本，避免在控制器尚未实现时先引入转换服务。
 
-判断端点是否就绪，除了看 `Established`，还可以问 discovery：
+除了查看 `Established`，还可以直接查询 discovery 来判断端点是否就绪：
 
 ```bash
 kubectl api-resources --api-group=demo.example.com
 ```
 
-CRD 刚 apply、这条命令还没有 `widgets` 时，不要把 CR 的失败归到 schema。等 `api-resources` 能列出它，再谈校验和裁剪。
+CRD 刚 apply 时，如果这条命令还没有列出 `widgets`，不要把 CR 的失败归因于 schema。等 `kubectl api-resources` 能列出该资源后，再检查校验和裁剪问题。
 
 ### 为什么 schema 必须结构完整
 
-structural 规则看起来像校验器的洁癖，后面会变成 Server-Side Apply 的前提。字段要能被稳定地定位成一条路径，API Server 才能记录“这段 spec 是谁写的”。缺 `type` 的节点让路径不稳定，CRD 会在 `NonStructural` condition 里报出来，而不是等到第 6 篇的冲突实验才爆。
+structural 规则看似只是校验器的严格要求，实际上也是后续使用 Server-Side Apply 的前提。字段必须能稳定定位到具体路径，API Server 才能记录“这段 spec 是谁写的”。缺少 `type` 的节点会让路径无法稳定解析，CRD 会通过 `NonStructural` condition 报告，而不必等到第 6 篇做冲突实验才暴露。
 
-因此 CRD 提交之后除了等 `Established`，还要看 conditions 里没有 `NonStructural=True`。`NamesAccepted` 也值得看一眼：plural、singular、kind 与已有资源冲突时，端点不会按你期望的名字出现。实验 2 的 jsonpath 会把这些 type 都打出来。只盯着 `Established`，会漏掉“端点起来了，但 schema 不结构完整”的情况。
+因此，提交 CRD 后除了等待 `Established`，还要确认 conditions 中没有 `NonStructural=True`。也值得检查 `NamesAccepted`：如果 plural、singular 或 kind 与已有资源冲突，端点就不会以预期名称出现。实验 2 的 jsonpath 会打印这些 condition type。只关注 `Established`，可能漏掉“端点已经建立，但 schema 不符合 structural 要求”的情况。
 
-自定义对象的 `metadata.generation` 从 1 开始。改 `spec.color` 再读一次，generation 应该变成 2；只 patch status 子资源则不应增加。后一种写法是下一篇的全部内容，这里先不要把 status 写进 Git。Git 里的 Widget 清单只保留 `spec`。控制器和人各写各的子资源，靠的就是第 2 篇那两条 URL，而不是把整份对象来回 apply。下一次写 CRD 时，先把这份清单放进 Git，再单独考虑谁有资格写 status。权限不够时，失败会出现在 status 子资源上，主资源的 spec 仍然能改。把这两条请求分开记在排障笔记里，不要并成同一次失败。
+自定义对象的 `metadata.generation` 从 1 开始。修改 `spec.color` 后再读取，generation 应增加到 2；只 patch status 子资源则不会增加。后一种操作将在下一篇详细说明，这里先不要把 status 写进 Git。Git 中的 Widget 清单只保留 `spec`。人与控制器通过第 2 篇介绍的两条 URL 分别写入，而不是反复 apply 整份对象。下次编写 CRD 时，可以先把这份清单纳入 Git，再单独考虑谁有权写 status。权限不足时，失败通常发生在 status 子资源请求上，主资源的 spec 仍然可以修改；排障记录也应将两类请求分开。
 
 ## 动手实验
 
@@ -174,7 +174,7 @@ kubectl apply -f widget-crd.yaml
 kubectl apply -f widget.yaml
 ```
 
-预期：第二次命令失败，大意是找不到 `demo.example.com/v1` 的 `widgets` 资源。若机器很快、CRD 已经 Established，这一步可能偶然成功。把命令再跑一次前，先删掉 CRD 和已经创建的 CR，重新开始，才能看到失败。失败是端点还没就绪，不是 `color` 写错。
+预期第二条命令会失败，提示找不到 `demo.example.com/v1` 下的 `widgets` 资源。如果机器速度较快、CRD 已进入 Established，这一步也可能意外成功。若要再次观察失败，先删除已创建的 CR 和 CRD，再从头执行。这里的失败表示端点尚未就绪，并不是 `color` 字段写错。
 
 ### 实验 2：等到 Established 再提交
 
@@ -184,7 +184,7 @@ kubectl apply -f widget.yaml
 kubectl get widget demo -o yaml
 ```
 
-预期：CR 创建成功。看输出里的 `spec`：有 `color: blue`，没有 `extra`。`extra` 不在 schema 里，被裁掉了。`metadata.generation` 应为 1。
+预期 CR 会成功创建。输出中的 `spec` 应包含 `color: blue`，但不包含 `extra`，因为后者未在 schema 中声明，已被裁剪。`metadata.generation` 应为 1。
 
 再确认 condition：
 
@@ -230,7 +230,7 @@ kubectl apply -f widget.yaml
 kubectl get widget demo -o jsonpath='{.spec}{"\n"}'
 ```
 
-预期：`bag.note` 还在。`bag` 标了 `x-kubernetes-preserve-unknown-fields: true`，未知键不会被裁掉。`color` 旁边若再加一个未声明的键，那个键仍会被裁掉，因为 preserve 只标在 `bag` 上。
+预期 `bag.note` 仍然存在。由于 `bag` 设置了 `x-kubernetes-preserve-unknown-fields: true`，其中的未知键不会被裁剪。如果在 `color` 同级加入一个未声明的键，该键仍会被裁剪，因为 preserve 只作用于 `bag`。
 
 ### 清理
 

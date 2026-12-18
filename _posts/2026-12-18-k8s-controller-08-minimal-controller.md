@@ -20,48 +20,48 @@ description: "把前七篇收成一个进程：读 spec.color，写 status、条
 
 ## 前置知识
 
-前七篇分别写了 reconcile、对象与 watch、CRD、条件、finalizer、字段所有权、身份和准入。这一篇不再引入新的 API 概念，只把它们放进同一个进程。实验用 kind。Go 版本跟 [controller-runtime v0.25.3 的 go.mod](https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/go.mod) 走，那一行是 `go 1.26.0`，依赖的 `k8s.io/*` 是 `v0.37.0`。比这个旧的 Go 不必硬编。
+前七篇依次介绍了 reconcile、对象与 watch、CRD、conditions、finalizer、字段所有权、身份和准入。本文不再引入新的 API 概念，而是把这些内容放进同一个进程。实验使用 kind。Go 版本以 [controller-runtime v0.25.3 的 go.mod](https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/go.mod) 为准，其中声明 `go 1.26.0`，依赖的 `k8s.io/*` 版本为 `v0.37.0`，无需强行使用更旧的 Go。
 
 ## 引子
 
-到这里很容易再写一份“控制器原理”的提纲。kind 里真正缺的是一个你能停掉的进程：停掉之后改 `spec.color`，status 停在旧值；跑起来之后自己追上。下面这份程序只做这一件事，外加删除时摘掉 finalizer。它不用 kubebuilder 生成脚手架。生成器会把同一套逻辑拆进 api、config 和 main。本篇要看的是 `Reconcile` 函数本身。
+讲到这里，再列一遍“控制器原理”并没有太多价值。真正适合用 kind 验证的是一个可以停下来的进程：停掉它以后修改 `spec.color`，status 会保持旧值；重新启动后，控制器会自动追上变化。下面的程序只做这件事，另外在删除时移除 finalizer。它不使用 kubebuilder 生成工程，而是直接聚焦 `Reconcile` 函数本身。
 
 ## 正文
 
 ### 请求里没有事件类型
 
-[v0.25.3 的 reconcile.go](https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/pkg/reconcile/reconcile.go) 把 `Request` 定义成名字和命名空间。注释写明：调和是 level-based。动作不由单次事件驱动，而由从 API Server 或本地缓存读到的集群现状驱动。举例是 Pod 删除：请求里不会写着“有个 Pod 被删了”，函数要自己读，发现 Pod 不在了。
+[v0.25.3 的 reconcile.go](https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/pkg/reconcile/reconcile.go) 只在 `Request` 中保存名称和命名空间。注释说明调和采用 level-based 模式：控制器依据从 API Server 或本地缓存读取到的当前状态行动，而不是依据某一次具体事件。以删除 Pod 为例，请求不会写明“刚才有 Pod 被删除”，函数需要自行读取并发现对象已经不存在。
 
-同一文件里的 `Reconcile` 约定：返回的 error 非空时，Result 被忽略，请求按指数退避重新入队。唯一的例外是 `TerminalError`，那一种不再重试。error 为空且 `RequeueAfter` 大于 0 时，到点再入队。本篇的成功路径返回空 Result 和 nil，不再轮询。下一次进入函数，是因为 watch 又把同一个名字放进了队列。队列会把相同的请求合并掉。
+同一文件还约定了 `Reconcile` 的返回语义：如果 error 非空，Result 会被忽略，请求按指数退避重新入队；`TerminalError` 是唯一例外，不会再重试。如果 error 为空且 `RequeueAfter` 大于 0，请求会在指定时间后重新入队。本文的成功路径直接返回空 Result 和 nil，不主动轮询；后续调用来自 watch 再次把同一个名称送入队列，相同请求会被队列合并。
 
-`client.IgnoreNotFound` 在 [interfaces.go](https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/pkg/client/interfaces.go)：NotFound 变成 nil，其他错误原样返回。对象已经删掉时，调和应当结束，而不是退避重试。
+[interfaces.go](https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/pkg/client/interfaces.go) 中的 `client.IgnoreNotFound` 会把 NotFound 转成 nil，其他错误原样返回。对象已经删除时，调和就应结束，而不是继续退避重试。
 
-这些句子里没有 “edge-triggered” 这个词。第 1 篇说过，官方控制器文档描述的是循环去对齐，level-based 这个词出现在这份库的注释里。两边说的是同一件事。
+这里并没有出现 “edge-triggered” 一词。第 1 篇提到，官方控制器文档用循环对齐描述这套模型，而这份库的注释称为 level-based；两者表达的是同一件事。
 
 ### 为什么不用生成出来的 Go 类型
 
-kubebuilder 会为 CRD 生成结构体，再交给 `For(&yourv1.HealthCheck{})`。本篇用 `unstructured.Unstructured`，是为了把 CRD 的 YAML 和控制器放在一起读，而不先学代码生成。
+kubebuilder 会为 CRD 生成结构体，再传给 `For(&yourv1.HealthCheck{})`。本文改用 `unstructured.Unstructured`，以便在不引入代码生成的情况下，把 CRD YAML 和控制器代码放在一起理解。
 
-这能工作，是因为 [apimachinery v0.37.0 的 Scheme.ObjectKinds](https://github.com/kubernetes/apimachinery/blob/v0.37.0/pkg/runtime/scheme.go) 对 `Unstructured` 有特例：对象自己声明的 GVK 就是它的 GVK，Kind 或 Version 为空则报错。controller-runtime 的 `For` 会调用 `GVKForObject`。所以 `SetGroupVersionKind` 必须发生在 `For` 和 `Get` 之前。空的 Unstructured 交给 `For`，控制器在启动时就会因为没有 Kind 失败。
+之所以可行，是因为 [apimachinery v0.37.0 的 Scheme.ObjectKinds](https://github.com/kubernetes/apimachinery/blob/v0.37.0/pkg/runtime/scheme.go) 对 `Unstructured` 做了特殊处理：直接使用对象声明的 GVK，如果 Kind 或 Version 为空就报错。controller-runtime 的 `For` 会调用 `GVKForObject`，所以必须在 `For` 和 `Get` 之前调用 `SetGroupVersionKind`。如果把空的 Unstructured 交给 `For`，控制器会在启动时因缺少 Kind 而失败。
 
-不要用这一版里的 `ObjectReconciler` 配 Unstructured。那个适配器会 `reflect.New` 出一个新对象再 `Get`。新对象上没有你设置的 GVK。本篇自己写 `Reconcile(ctx, req)`，在函数里构造对象并设置 GVK。
+不要在这一版中搭配 Unstructured 使用 `ObjectReconciler`。该适配器会通过 `reflect.New` 创建新对象再执行 `Get`，新对象不会保留先前设置的 GVK。因此本文会自己实现 `Reconcile(ctx, req)`，并在函数内创建对象、设置 GVK。
 
-整数用 [NestedInt64](https://github.com/kubernetes/apimachinery/blob/v0.37.0/pkg/apis/meta/v1/unstructured/helpers.go)。它只接受 `int64`，类型不对会把实际类型写进错误。通过 client 读回来的整数字段在这条路径上是 int64。若你改用 `encoding/json` 把对象解进 `map[string]interface{}`，数字会变成 float64，这个函数就会报错。那是另一条解码路径，不是本篇的 `r.Get`。
+整数通过 [NestedInt64](https://github.com/kubernetes/apimachinery/blob/v0.37.0/pkg/apis/meta/v1/unstructured/helpers.go) 读取。它只接受 `int64`，类型不符时会把实际类型写进错误信息。本文通过 client 读回的整数字段正是 int64。如果改用 `encoding/json` 把对象解到 `map[string]interface{}`，数字会变成 float64，调用这个函数就会报错；这是另一条解码路径，并非本文使用的 `r.Get`。
 
 ### 四个分支，每次都读全量
 
-函数不做 “这是 update 事件所以只改 status”。每次都是：
+函数不会因为“这是一次 update 事件”就只修改 status，而是每次执行完整判断：
 
-1. `Get`。NotFound 就结束。
-2. 已有 `deletionTimestamp`：只从 finalizer 列表里去掉 `healthchecks.demo.example.com/cleanup`，然后 `Update`。不写 status。外部没有要清理的资源，摘掉 finalizer 就是清理。
-3. 没有这个 finalizer：补上，`Update`，返回。metadata 变更会再次入队，下一轮再写 status。
-4. 比较 `spec.color` 和 `status.color`，以及 `status.observedGeneration` 和 `metadata.generation`。都相等就返回，避免空转。不相等才写 status 子资源。
+1. 调用 `Get`；如果对象不存在，就结束。
+2. 如果已有 `deletionTimestamp`，就从 finalizer 列表中移除 `healthchecks.demo.example.com/cleanup` 并执行 `Update`，不再写 status。这里没有外部资源需要清理，移除 finalizer 就完成清理。
+3. 如果还没有这个 finalizer，就补上并执行 `Update`，随后返回。metadata 的变化会再次触发入队，下一轮再写 status。
+4. 比较 `spec.color` 与 `status.color`，以及 `status.observedGeneration` 与 `metadata.generation`。全部一致时直接返回，避免无意义的更新；否则写入 status 子资源。
 
-条件 `Ready` 的 `status` 在本篇里一旦写成 True 就保持 True。`lastTransitionTime` 只在原来不是 True 时取现在。颜色从 blue 改成 red 时，条件状态没变，时间戳必须沿用旧值，变的是 `observedGeneration` 和 `status.color`。这是第 4 篇那条规则在代码里的样子。
+本文将 `Ready` 条件写成 True 后就保持不变。只有原状态不是 True 时，`lastTransitionTime` 才取当前时间。因此颜色从 blue 改为 red 时，条件状态并未变化，时间戳要沿用旧值，只更新 `observedGeneration` 和 `status.color`。这就是第 4 篇所说规则在代码中的体现。
 
-status 用 `Status().Update` 写子资源，而不是 `Update` 整份对象。第 3 篇的 CRD 开了 status 子资源之后，这条调用才有独立端点。schema 里没有的字段会被裁掉，所以 `observedGeneration` 和 `conditions` 都写进 OpenAPI。
+这里通过 `Status().Update` 更新 status 子资源，而不是用 `Update` 写整份对象。第 3 篇创建的 CRD 已启用 status 子资源，所以这次调用会走独立端点。schema 中没有声明的字段会被裁掉，因此 OpenAPI 定义中必须包含 `observedGeneration` 和 `conditions`。
 
-本篇的进程用你的 kubeconfig，kind 上通常是管理员。第 7 篇的只读实验如果还留在集群里，不要用那个 token 跑控制器，它写不了 status。生产里再换成专用 ServiceAccount：对 `healthchecks` 做 get、list、watch，对 `healthchecks/status` 做 update 和 patch。这里不把 Role 再搭一遍。
+本文的进程使用你的 kubeconfig；在 kind 中，它通常拥有管理员权限。如果第 7 篇的只读实验资源还在，不要用那个 token 启动控制器，因为它不能写 status。生产环境应改用专用 ServiceAccount，为 `healthchecks` 授予 get、list、watch，为 `healthchecks/status` 授予 update 和 patch；本文不再重复定义 Role。
 
 ```mermaid
 flowchart TD
@@ -75,25 +75,25 @@ flowchart TD
 
 ### 这份代码故意不做什么
 
-它不创建 Pod，也不写 ownerReferences。第 5 篇已经做过归属和级联。HealthCheck 没有子对象，删除时没有要等的级联，finalizer 只是为了让你看见“进程停了，删除会停住”。
+它不会创建 Pod，也不会写 ownerReferences；归属关系和级联删除已在第 5 篇介绍。HealthCheck 没有子对象，因此删除时也没有需要等待的级联操作。这里的 finalizer 只是为了直观展示：控制器进程停止后，删除会被卡住。
 
-它不用 Server-Side Apply。管理员 kubeconfig 下，对 status 子资源的 `Update` 足够把实验做完。第 6 篇的 field manager 留在 ConfigMap 那一课。若第二个进程也在写同一份 status，这里会得到冲突错误并返回。按 reconcile.go 的约定，非空 error 会退避重试。那是正确的失败。第一版不要把强制覆盖写进成功路径。
+它不使用 Server-Side Apply。使用管理员 kubeconfig 时，直接 `Update` status 子资源足以完成实验；第 6 篇的 field manager 仍留在 ConfigMap 示例中。如果另一个进程也在修改同一份 status，本进程会收到冲突错误并返回。按照 reconcile.go 的约定，非空 error 会触发退避重试，这次失败也是合理的；第一版没有必要通过强制覆盖来掩盖冲突。
 
-它不设置 `RequeueAfter`。`spec.color` 不会在集群外面自己变。spec 一改，watch 会把名字再放进队列。用固定间隔轮询，只会掩盖比较条件写错：明明已经对齐，却仍在刷 status。
+它也不设置 `RequeueAfter`。`spec.color` 不会在集群外自动变化；spec 一旦修改，watch 就会重新把对象名称送入队列。固定周期轮询反而可能掩盖错误的比较条件，导致状态已经一致时仍持续写入 status。
 
-`Named("healthcheck")` 不是功能开关。v0.25.3 的 builder 在你不调用 `Named`、但又能解析出 GVK 时，用 Kind 的小写当控制器名。`HealthCheck` 一样会变成 `healthcheck`。写出来，只是让日志里的名字不依赖这条回退。
+`Named("healthcheck")` 不是功能开关。如果不调用 `Named` 且 builder 能解析 GVK，v0.25.3 会把 Kind 转成小写作为控制器名，因此 `HealthCheck` 最终仍是 `healthcheck`。这里显式写出名称，是为了避免日志中的控制器名依赖这条默认规则。
 
-实验若看到 `status.observedGeneration` 的类型错误，先确认走的是 `r.Get`，而不是自己 `json.Unmarshal` 进 `map[string]interface{}`。后者把整数解成 float64，`NestedInt64` 会拒绝，并在错误里写出实际类型。不要为了消掉这个错误去改 CRD 的 format。
+如果实验中出现 `status.observedGeneration` 的类型错误，先确认数据是通过 `r.Get` 读取的，而不是由 `json.Unmarshal` 解到 `map[string]interface{}`。后者会把整数解析为 float64，`NestedInt64` 会拒绝并报告实际类型。此时不应通过修改 CRD 的 format 来掩盖问题。
 
 
 
 ### 这份 CRD 以后怎么被健康检查读
 
-对象的契约就三样。`spec.color` 是人写的期望。`status.color` 是控制器确认过的值。`status.conditions` 里类型为 `Ready`、状态为 `True`，表示两边一致，并且 `observedGeneration` 应等于当时的 `metadata.generation`。系列二写 Lua health 时，直接读这个条件。条件缺失，或 `observedGeneration` 落后于 generation，都应当看成还没就绪，而不是沿用上一次的 Healthy。本篇不写 Lua，也不在 Argo CD 里注册这个资源。
+这个对象的契约很简单：`spec.color` 保存期望值，`status.color` 保存控制器确认过的值，`status.conditions` 中状态为 `True` 的 `Ready` 条件表示两边已经一致，此时 `observedGeneration` 应等于对应的 `metadata.generation`。系列二编写 Lua health 检查时会直接读取这个条件；如果条件缺失，或 `observedGeneration` 落后于 generation，都应判定为尚未就绪，不能继续沿用上一次的 Healthy。本文不实现 Lua，也不在 Argo CD 中注册该资源。
 
 ## 动手实验
 
-先看 Go 版本。`go version` 低于 1.26 就停。controller-runtime v0.25.3 的 go.mod 写的是 1.26.0。本文不提供安装包地址。
+先确认 Go 版本；如果 `go version` 低于 1.26，请先停止。controller-runtime v0.25.3 的 go.mod 声明版本为 1.26.0，本文不提供安装包地址。
 
 ```bash
 kind create cluster --name controller-demo 2>/dev/null || true
@@ -330,7 +330,7 @@ go mod tidy
 go run .
 ```
 
-`go get` 会按 v0.25.3 的 go.mod 拉 `k8s.io/* v0.37.0`。不要改成 floating 的 `latest`。另开一个终端操作集群。
+`go get` 会根据 v0.25.3 的 go.mod 引入 `k8s.io/* v0.37.0`。不要把版本改成会漂移的 `latest`。完成后另开一个终端操作集群。
 
 ### 实验 1：停掉进程时，status 不该自己变
 
@@ -350,17 +350,17 @@ kubectl apply -f sample.yaml
 kubectl get healthcheck sample -o jsonpath='gen={.metadata.generation} color={.status.color}{"\n"}'
 ```
 
-预期：generation 是 1，`status.color` 为空。没有控制器，声明不会自己变成现状。
+预期 generation 为 1，`status.color` 为空。这说明在没有控制器运行时，声明不会自行变成现状。
 
 ### 实验 2：跑起来之后对齐
 
-启动 `go run .`。日志里应出现 finalizer 被加上，以及 status 被更新。字面格式随 zap 变化，不要要求跟某次粘贴逐字相同。然后：
+启动 `go run .`。日志中应依次出现添加 finalizer 和更新 status；具体文字格式可能随 zap 变化，不必逐字一致。然后运行：
 
 ```bash
 kubectl get healthcheck sample -o jsonpath='gen={.metadata.generation} obs={.status.observedGeneration} color={.status.color} ready={.status.conditions[0].status} reason={.status.conditions[0].reason} fin={.metadata.finalizers[0]}{"\n"}'
 ```
 
-预期：`gen` 与 `obs` 相等，color 为 blue，ready 为 True，reason 为 ColorObserved，finalizer 为 `healthchecks.demo.example.com/cleanup`。把 `lastTransitionTime` 抄下来。
+预期 `gen` 与 `obs` 相等，color 为 blue，ready 为 True，reason 为 ColorObserved，finalizer 为 `healthchecks.demo.example.com/cleanup`。先记下当前的 `lastTransitionTime`。
 
 改期望值：
 
@@ -368,11 +368,11 @@ kubectl get healthcheck sample -o jsonpath='gen={.metadata.generation} obs={.sta
 kubectl patch healthcheck sample --type=merge -p '{"spec":{"color":"red"}}'
 ```
 
-再跑同一条 jsonpath。预期：generation 比刚才大 1，observedGeneration 追上新值，color 为 red，ready 仍为 True。`lastTransitionTime` 与抄下来的相同。若时间戳变了，说明条件状态被当成了一次新的转换，回到代码里看 Ready 是否一直是 True。
+再次运行同一条 jsonpath。预期 generation 比之前大 1，observedGeneration 追上新值，color 变为 red，ready 仍为 True，`lastTransitionTime` 也保持不变。如果时间戳变了，说明代码把条件当作发生了一次新的状态转换，应回头检查 Ready 是否一直为 True。
 
 ### 实验 3：没有进程，删除会停住
 
-在控制器还在跑时执行删除，对象应当消失，因为进程会摘 finalizer。先把进程停掉（Ctrl-C），再创建一次，等它因为没有进程而带着 finalizer 留下来是做不到的——finalizer 是进程加上的。所以顺序是：
+如果控制器仍在运行，删除对象时进程会及时移除 finalizer，对象随即消失。要观察删除卡住的情况，必须先确保对象已经带有 finalizer，再停止进程；因为 finalizer 正是由控制器添加的，不可能先停进程再让对象带上它。正确顺序是：
 
 1. 保证 `go run .` 正在跑，对象上已经有 finalizer。
 2. 停掉 `go run .`。
@@ -382,9 +382,9 @@ kubectl patch healthcheck sample --type=merge -p '{"spec":{"color":"red"}}'
 kubectl delete healthcheck sample --wait=true --timeout=20s
 ```
 
-预期：命令超时，对象还在，`deletionTimestamp` 有值，finalizer 还在。这就是第 5 篇的现象，这次挡住删除的是你自己的进程，而不是 API Server 的演示字符串。
+预期命令会超时，而对象仍然存在，`deletionTimestamp` 已设置，finalizer 也还在。这正是第 5 篇展示的行为；这一次阻止删除的是控制器尚未移除的 finalizer，而不是 API Server 的演示字符串。
 
-重新 `go run .`。预期：日志出现 finalizer removed，对象随后消失。不需要再敲一次 delete。
+重新运行 `go run .`。预期日志出现 finalizer removed，对象随后自动消失，无需再次执行 delete。
 
 ### 清理
 
@@ -396,7 +396,7 @@ kubectl patch healthcheck sample --type=json -p='[{"op":"remove","path":"/metada
 kubectl delete crd healthchecks.demo.example.com --ignore-not-found
 ```
 
-若对象已随实验 3 消失，patch 会失败，可以忽略。不要在 finalizer 还被活着的控制器使用时手工摘掉。那会跳过清理。本篇没有外部资源，所以停进程之后再摘是安全的。
+如果对象已在实验 3 中消失，patch 失败可以忽略。不要在控制器仍运行时手工移除 finalizer，否则会跳过控制器的清理流程。本文没有外部资源，因此停止进程后再手工移除是安全的。
 
 ## 常见误区与排障
 
@@ -404,10 +404,10 @@ kubectl delete crd healthchecks.demo.example.com --ignore-not-found
 |---|---|---|
 | `go run` 立刻因 missing kind 退出 | `For` 拿到的 Unstructured 没有 GVK | 在 `For` 之前 `SetGroupVersionKind` |
 | status 一直空，日志没有 status updated | 控制器没用这份 kubeconfig，或 CRD 还没 Established 就启动了 | 先 wait Established，再在能 `kubectl get` 的同一环境里 `go run` |
-| 改 color 后 observedGeneration 不动 | 进程没在跑，或 `Status().Update` 在报错后你没看日志 | 错误非空会退避重试。先看日志里的 conflict 或 schema 错误 |
+| 修改 color 后 observedGeneration 不变 | 进程未运行，或 `Status().Update` 报错但尚未查看日志 | 非空 error 会触发退避重试；先检查日志中的 conflict 或 schema 错误 |
 | lastTransitionTime 每次 patch 都变 | 每次都 `time.Now()`，没有沿用已经是 True 的条件 | 按本篇那样只在状态不是 True 时刷新 |
 | 删除一直卡住 | 进程停了，finalizer 还在 | 这是预期。启动进程让它摘，或确认进程已死之后再手工摘 |
-| 用第 7 篇的 reader 跑这个进程 | 那个账号不能写 status | 实验用管理员 kubeconfig。生产另写 ServiceAccount |
+| 使用第 7 篇的 reader 运行控制器 | 该账号不能写 status | 实验使用管理员 kubeconfig，生产环境则创建专用 ServiceAccount |
 
 ## 自测题
 
@@ -419,11 +419,11 @@ kubectl delete crd healthchecks.demo.example.com --ignore-not-found
 
 <details markdown="1"><summary>答案</summary>
 
-1. v0.25.3 的注释写明调和是 level-based。请求只带名字和命名空间，工作队列还会合并相同请求。函数必须 `Get` 当前对象，自己判断 deletionTimestamp、spec 和 status。
-2. `IgnoreNotFound` 把 NotFound 变成 nil。按同一文件的约定，非空 error 会指数退避重试。对象已经不在了，再试也读不到，应当结束。
-3. 不应该。`lastTransitionTime` 记录的是条件状态的转换。True 没变成 False 或 Unknown，时间戳沿用。要变的是 `status.color` 和 `observedGeneration`。
-4. 对象上还有 `healthchecks.demo.example.com/cleanup`。API Server 会等 finalizer 列表空了才真正删除。进程停了就没有人摘这个字符串。
-5. 读 `status.conditions` 里 Ready 的状态，同时看 `status.observedGeneration` 是否等于 `metadata.generation`。只看到上一次的 True、generation 已经往前走了，就是第 4 篇说的过期条件。
+1. v0.25.3 将调和定义为 level-based。请求只包含名称和命名空间，工作队列还会合并相同请求，因此函数必须自行 `Get` 当前对象，再判断 deletionTimestamp、spec 和 status。
+2. `IgnoreNotFound` 会把 NotFound 转成 nil。返回非空 error 会导致指数退避重试；对象已经不存在，再试也无法读到，因此应直接结束。
+3. 不应变化。`lastTransitionTime` 记录条件状态的转换；True 没有变成 False 或 Unknown，因此时间戳保持不变，需要更新的是 `status.color` 和 `observedGeneration`。
+4. 对象上仍有 `healthchecks.demo.example.com/cleanup`。API Server 只有在 finalizer 列表为空后才会真正删除对象；进程停止后，没有控制器负责移除这个 finalizer。
+5. 应读取 `status.conditions` 中 Ready 的状态，同时确认 `status.observedGeneration` 是否等于 `metadata.generation`。如果只看到上一次的 True，而 generation 已经向前推进，这就是第 4 篇所说的过期条件。
 
 </details>
 
@@ -438,4 +438,4 @@ kubectl delete crd healthchecks.demo.example.com --ignore-not-found
 
 ## 下一篇预告
 
-系列一到这里为止。系列二从 Argo CD 的组件写起。讲到 Lua 健康检查时，会回到本篇这个 `HealthCheck`：Ready 为 True 且 `observedGeneration` 追上 generation，才算健康。
+系列一到此结束。系列二将从 Argo CD 的组件讲起；介绍 Lua 健康检查时，会再次用到本文的 `HealthCheck`。只有 Ready 为 True，且 `observedGeneration` 已追上 generation，才算健康。

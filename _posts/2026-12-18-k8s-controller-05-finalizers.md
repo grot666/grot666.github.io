@@ -23,25 +23,25 @@ description: "删除请求先写上 deletionTimestamp。finalizer 不清空，�
 
 ## 引子
 
-`kubectl delete` 返回了，`kubectl get` 却还能看到这个对象，状态是 Terminating。再删一次，还在。新手会以为 API Server 丢了删除请求，于是去重启控制器。
+执行 `kubectl delete` 后，`kubectl get` 仍能看到对象，状态还是 Terminating。再删一次也没有变化，因此很容易误以为 API Server 丢了删除请求，甚至去重启控制器。
 
-删除请求已经生效。API Server 写下了 `.metadata.deletionTimestamp`，返回 202，对象进入终止状态。只要 `metadata.finalizers` 非空，对象就不会从存储里消失。控制器的工作是做完清理，然后把自己的 finalizer 摘掉。没人摘，对象就一直可见。
+事实上，删除请求已经生效：API Server 写入了 `.metadata.deletionTimestamp`，返回 202，并让对象进入终止状态。只要 `metadata.finalizers` 不为空，对象就不会从存储中消失。控制器需要先完成清理，再移除自己的 finalizer；如果一直没有人移除，对象就会一直可见。
 
 ## 正文
 
 ### ownerReferences 把父子关系写在子对象上
 
-依赖对象用 `metadata.ownerReferences` 指向所有者。一份有效的引用包含所有者的名字和 uid，并且和依赖对象在同一个命名空间。ReplicaSet、DaemonSet、Deployment、Job、CronJob、ReplicationController 这类内置控制器会自动填上这个字段。
+依赖对象通过 `metadata.ownerReferences` 指向所有者。一个有效引用包含所有者的名称和 uid，而且所有者与依赖对象位于同一个命名空间。ReplicaSet、DaemonSet、Deployment、Job、CronJob 和 ReplicationController 等内置控制器会自动填写这个字段。
 
 引用里还有 `blockOwnerDeletion`。它决定这个依赖对象能不能挡住所有者被垃圾回收删掉。控制器（例如 Deployment 控制器）在设置 ownerReferences 时，Kubernetes 会把这个字段设为 true。
 
-因此“谁拥有谁”要看子对象，不要在父对象上找一个 children 列表。父对象被删掉之后，垃圾回收根据这些引用决定子对象的命运。uid 对不上的引用是悬空的：同名的新对象不会自动接管旧孩子。
+所以，要判断“谁拥有谁”，应查看子对象，而不是去父对象里找 children 列表。父对象被删除后，垃圾回收器会根据这些引用决定子对象的去向。如果引用中的 uid 对不上，这条引用就是悬空的；同名的新对象不会自动接管旧对象的子资源。
 
 ### 三种级联，默认是 background
 
 官方垃圾回收文档把级联分成三种。
 
-**Foreground。** 所有者先进入“删除进行中”。API Server 设置 `deletionTimestamp`，并把 `metadata.finalizers` 设为 `foregroundDeletion`。对象仍然可见。控制器删掉它知道的、且 `blockOwnerDeletion` 为 true 的依赖对象，然后再删所有者。文档写明：foreground 期间，能挡住所有者删除的，只是那些 `blockOwnerDeletion=true` 且还在垃圾回收控制器缓存里的依赖。
+**Foreground。** 所有者先进入“删除进行中”：API Server 写入 `deletionTimestamp`，并为 `metadata.finalizers` 添加 `foregroundDeletion`，此时对象仍然可见。垃圾回收器先删除它已知且 `blockOwnerDeletion=true` 的依赖对象，再删除所有者。文档还强调，在 foreground 删除期间，只有 `blockOwnerDeletion=true` 且仍存在于垃圾回收器缓存中的依赖对象，才能阻止所有者删除。
 
 **Background。** API Server 立刻删除所有者，垃圾回收控制器在后台清理依赖。这是默认行为。即使你不写 `--cascade`，也是 background，除非你显式指定 foreground 或 orphan。
 
@@ -55,7 +55,7 @@ kubectl delete deployment nginx-deployment --cascade=background
 kubectl delete deployment nginx-deployment --cascade=orphan
 ```
 
-所有者页面还补充：foreground 或 orphan 时，Kubernetes 会给所有者加上相应的 finalizer。foreground 加的是 `foreground` finalizer，以便先删掉 `blockOwnerDeletion=true` 的依赖。orphan 加的是 `orphan` finalizer，删除所有者后忽略依赖。垃圾回收文档使用的字符串是 `foregroundDeletion`。两个页面用词不完全相同。实验里以对象 yaml 里实际的 finalizer 字符串为准，不要只背其中一个。
+所有者页面还说明：foreground 或 orphan 模式下，Kubernetes 会给所有者添加相应的 finalizer。foreground 使用 `foreground` finalizer，以确保先删除 `blockOwnerDeletion=true` 的依赖；orphan 使用 `orphan` finalizer，以便删除所有者后保留依赖。不过，垃圾回收文档把 foreground 的名称写成 `foregroundDeletion`，与另一篇页面的用词不完全一致。实验时应以对象 YAML 中实际出现的字符串为准，不要只记其中一个名称。
 
 ```mermaid
 flowchart TD
@@ -69,7 +69,7 @@ flowchart TD
   G -->|否| I[从 API 中消失]
 ```
 
-图里的自定义 finalizer 和级联 finalizer 是同一份列表。任何一项没被摘掉，对象都还在。
+图中的自定义 finalizer 和级联删除使用的 finalizer 都存放在同一个列表中。只要还有一项未被移除，对象就不会消失。
 
 ### finalizer 是删除门槛，不是注解
 
@@ -84,13 +84,13 @@ PersistentVolume 的例子写在所有者文档里：卷仍被 Pod 使用时带�
 3. 从 `finalizers` 里去掉自己的那个键。
 4. 列表空了之后，API Server 才真正删除。
 
-不要在还没清理时就摘 finalizer。文档对“对象卡在删除中”的建议是：不要为了让删除继续而手工摘掉 finalizer。它在那里通常是有原因的，强行摘掉会留下外部资源或仍被引用的数据。排障时先找到应该摘它的控制器，看它为什么没跑。只有确认清理已经完成、控制器永远不会再来时，才考虑手工摘。
+不要在清理完成前移除 finalizer。对象卡在删除状态时，文档也不建议为了让删除继续而直接手工移除它；finalizer 通常有明确用途，强行删除可能留下外部资源或仍被引用的数据。排障时，应先找到负责移除它的控制器，确认控制器为什么没有运行。只有已经完成清理，并确定控制器不会再处理这个对象时，才考虑手动移除。
 
-第 1 篇说的“Pod 正在 Terminating 时副本数会短暂偏高”，和第这里是同一机制。旧 Pod 有 deletionTimestamp，新 Pod 已经创建，两者同时可见。ReplicaSet 若把正在终止的 Pod 算进现役，就会少创建一个；若不算，总数会暂时大于期望。看到偏高不要立刻判定控制器错误。
+第 1 篇提到“Pod 处于 Terminating 时，副本数可能短暂偏高”，也是这个机制造成的：旧 Pod 已有 `deletionTimestamp`，新 Pod 又已经创建，两者同时可见。如果 ReplicaSet 把正在终止的 Pod 算作现役副本，就会延后补建；如果不算，实际可见总数就会暂时高于期望值。看到短暂偏高，不能直接判定控制器出错。
 
 ### 和 reconcile 的关系
 
-删除不是一个特殊的边沿事件。对象还在，只是多了 deletionTimestamp 和 finalizer。控制器的 reconcile 仍是一次函数调用：若 deletionTimestamp 为空，就保证期望成立；若非空，就做清理并尝试摘掉自己的 finalizer。函数要幂等。清理做了两次不能删掉不该删的东西，摘 finalizer 做了两次也不能报错退出。
+删除并不是需要单独捕获的边沿事件。对象仍然存在，只是多了 `deletionTimestamp` 和 finalizer。控制器每次 reconcile 仍执行同一套逻辑：若 `deletionTimestamp` 为空，就使实际状态收敛到期望状态；若不为空，就完成清理并移除自己的 finalizer。这个过程必须幂等：重复清理不能删掉不该删除的东西，重复移除 finalizer 也不能导致错误退出。
 
 第 8 篇的最小控制器会加一个 finalizer。本篇先用手把这个状态走一遍，避免到第 8 篇才第一次看见 Terminating。
 
@@ -102,13 +102,13 @@ Terminating 的对象，排障只看三行 yaml，不要先看事件。
 kubectl get configmap hold -o jsonpath='ts={.metadata.deletionTimestamp}{"\n"}fin={.metadata.finalizers}{"\n"}uid={.metadata.uid}{"\n"}'
 ```
 
-`deletionTimestamp` 为空，说明删除请求根本没写上，去查 RBAC 和准入，而不是 finalizer。时间有了、finalizers 为空，对象却还在，这不该持续：再 get 一次，多半已经 NotFound。时间有了、finalizers 非空，名字就是线索。`demo.example.com/hold` 这种自定义键，去找加上它的控制器。`kubernetes.io/pv-protection` 这种内置键，去找文档里对应的前提，例如卷是否仍被 Pod 绑定。
+如果 `deletionTimestamp` 为空，说明删除请求没有生效，应检查 RBAC 和准入控制，而不是 finalizer。如果时间戳已经存在、finalizers 为空，而对象短暂仍可见，通常再执行一次 get 就会得到 NotFound。如果时间戳存在且 finalizers 非空，finalizer 名称就是排查线索：`demo.example.com/hold` 这类自定义键应追查由哪个控制器添加；`kubernetes.io/pv-protection` 这类内置键则应检查文档对应的前提，例如卷是否仍被 Pod 绑定。
 
-uid 用来确认你看的是不是同一份对象。有人删掉之后立刻重建了同名 ConfigMap，你却在看新对象，新对象没有 deletionTimestamp。名字相同不能说明删除失败。
+uid 用来确认当前看到的是否还是原对象。若对象删除后立即重建了同名 ConfigMap，而你实际看到的是新对象，它自然不会有 `deletionTimestamp`。名称相同并不代表旧对象删除失败。
 
 Namespace 卡在 Terminating 时，同样先列出命名空间里带 finalizer 的对象。Namespace 自己的 finalizer 往往在等这些对象先走。从 Namespace 入手清空 finalizer，会把还没清理的对象从 API 里抹掉，外部资源仍然在。本篇的 ConfigMap 实验就是这个过程的缩小版。把三行输出贴进笔记，比贴一整份 yaml 更有用：时间、finalizer 名单、uid。其余字段通常和“为什么删不掉”无关。
 
-foreground 抓不到窗口时不要反复删除生产对象。kind 里多创建一次 Deployment 即可。窗口短，是因为依赖少、控制器正常，不是因为 foreground 没生效。能稳定复现卡住的，是实验 1 的自定义 finalizer。用它理解机制，再用内置控制器理解级联。两件事不要用同一次删除混着看。先分开，笔记才对得上文档。
+如果抓不到 foreground 的可见窗口，不要反复删除生产对象，在 kind 中多建一个 Deployment 即可。窗口很短通常意味着依赖较少、控制器工作正常，并不代表 foreground 未生效。实验 1 的自定义 finalizer 才是稳定复现对象卡住的方式。建议先用它理解机制，再通过内置控制器观察级联删除，不要把两类现象混在一次删除中，否则笔记会很难与文档对应。
 
 ## 动手实验
 
@@ -163,7 +163,7 @@ kubectl delete deployment fg-demo --cascade=foreground --wait=false
 kubectl get deployment fg-demo -o jsonpath='ts={.metadata.deletionTimestamp} fin={.metadata.finalizers}{"\n"}' || true
 ```
 
-预期：要么还能读到对象，并且 `deletionTimestamp` 非空、finalizers 里能看到与 foreground 相关的项；要么删除已经完成，get 直接 NotFound。kind 上这个窗口可能很短。抓不到就多做一次，不要改笔记去迎合“一定能看到”。能看到时，把 finalizer 的原始字符串记下来，对照上面两个文档用词。
+预期有两种情况：对象仍可读取，此时 `deletionTimestamp` 非空，finalizers 中有 foreground 相关项；或者删除已经完成，get 直接返回 NotFound。kind 环境中的这个窗口可能很短。抓不到就重试一次，不要为了看到结果而修改预期。如果抓到了，应记录 finalizer 的原始字符串，并与前面两篇文档的用词对照。
 
 ### 清理
 

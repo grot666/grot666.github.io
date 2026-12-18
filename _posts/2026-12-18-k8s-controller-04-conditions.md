@@ -19,30 +19,30 @@ description: "用 status 子资源扮演控制器，把 generation 和 condition
 
 ## 前置知识
 
-第 2 篇区分了 `resourceVersion` 和 `generation`。第 3 篇的 Widget CRD 打开了 status 子资源，并引用了 CRD 文档里的规则：除了 `.metadata` 和 `.status`，其他变更才会增加 `.metadata.generation`。这一篇用这个规则做判断，不再重复 CRD 怎么写。
+第 2 篇已经区分了 `resourceVersion` 和 `generation`；第 3 篇则为 Widget CRD 启用了 status 子资源，并介绍了 CRD 文档中的规则：只有 `.metadata` 和 `.status` 之外的字段发生变化时，`.metadata.generation` 才会递增。本篇直接沿用这项规则，不再重复讲 CRD 的写法。
 
 Pod 的 generation 历史不同，见第 2 篇的 KEP-5067。下面的实验用自定义资源，不拿 Pod 当例子。
 
 ## 引子
 
-Widget 的 `status.conditions` 里有一条 `Ready=True`。你刚把 `spec.color` 从 blue 改成 red，页面仍显示就绪。这条 condition 是上一版 spec 留下的。
+Widget 的 `status.conditions` 里有一条 `Ready=True`。但刚把 `spec.color` 从 blue 改成 red，页面仍显示“就绪”。这很可能只是上一版 spec 留下的结论。
 
-只看 `status` 的布尔值，会把旧结论当成新结论。标准 condition 里有一个专门对付这件事的字段：`observedGeneration`。API 的定义是：它表示这条 condition 依据的那次 `.metadata.generation`。例如对象的 generation 已经是 12，而 condition 上仍是 9，这条 condition 相对当前对象就是过期的。
+只看 `status` 的布尔值，就容易把旧结论误当成当前结论。标准 condition 为此提供了 `observedGeneration`：它记录这条 condition 是根据哪个 `.metadata.generation` 得出的。如果对象当前是 generation 12，而 condition 记录的仍是 9，那么这条 condition 对当前对象已经过期。
 
 ## 正文
 
 ### generation 只数期望
 
-对第 3 篇那种带 schema 的自定义资源，generation 是期望状态的序号。改 `spec` 会加一。改标签、注解，或者只写 status，不加。`resourceVersion` 则每次持久化都变，不能拿来回答“用户的意图变了没有”。
+对于第 3 篇那种带 schema 的自定义资源，generation 可以理解为期望状态的版本号。修改 `spec` 会让它加一；修改标签、注解或只更新 status，则不会。`resourceVersion` 每次持久化对象时都会变化，不能用来判断“用户的期望是否变了”。
 
-控制器的完成条件因此是一个等式，而不是“我曾经成功过”：
+因此，不能用“控制器曾经成功过”来判断当前状态，而要检查下面这个关系：
 
 ```text
 status 里记录的 observedGeneration == metadata.generation
 并且对应的 condition.status 是 True
 ```
 
-左边小于右边，说明 spec 又变了，上次的成功作废。左边等于右边且 status 为 False，说明控制器已经看过这一版，但结果是失败，不需要再假装自己还没处理。
+如果左边小于右边，说明 spec 又变了，上一次的成功结论已经失效。如果两边相等，但 status 为 False，说明控制器已经处理过这一版，只是处理结果为失败；不应把它误判成“还没处理”。
 
 ### 一条 condition 里有什么
 
@@ -55,11 +55,11 @@ status 里记录的 observedGeneration == metadata.generation
 | `reason` | 给程序看的标识，CamelCase，不能是空字符串 |
 | `lastTransitionTime` | 这次 status 从另一个值变过来的时间。若不知道底层变化时刻，可以用 API 字段发生变化的时间 |
 
-`message` 给人读，可以为空。`observedGeneration` 可选，但是你自己的控制器应该写上。不写的话，调用方无法把这条 condition 绑定到某一版 spec。
+`message` 面向人类阅读，可以为空。`observedGeneration` 在 API 中是可选字段，但自建控制器应当写入；否则，调用方无法确认这条 condition 对应哪一版 spec。
 
 Pod 的 condition 也有 `observedGeneration`，文档写的是：记录这条 condition 时 Pod 的 `.metadata.generation`。内置工作负载和自定义资源用的是同一套比较方法。
 
-`lastTransitionTime` 只在 `status` 变化时更新。`reason` 或 `message` 变了、`status` 没变，不应该刷新这个时间。否则“最近一次状态翻转”就失去了意义。实验里我们让 status 从缺省变成 True，所以要写一个新的时间。
+`lastTransitionTime` 只应在 `status` 变化时更新。如果只是 `reason` 或 `message` 变了，`status` 没变，就不应刷新这个时间，否则它就不再表示“最近一次状态切换”。本实验把 status 从缺省值改为 True，所以需要写入新的时间。
 
 ### status 不进 Git
 
@@ -72,11 +72,11 @@ Widget 的清单只保留 `spec`。status 只出现在集群里，由控制器�
 
 ### 用子资源写入，避免把自己的观察算成新期望
 
-`kubectl patch --subresource=status` 打到的是 `/status`。按 CRD 文档，这条路径忽略 status 以外的修改，因此不会增加 generation。若 generation 增加了，说明请求打到了主资源：要么 kubectl 太旧、不认识 `--subresource`，要么 CRD 没有打开 status 子资源。
+`kubectl patch --subresource=status` 会请求 `/status`。按照 CRD 文档，这条路径会忽略 status 之外的修改，因此不会增加 generation。如果 generation 增加了，说明请求实际上落到了主资源；常见原因是 kubectl 版本太旧、不支持 `--subresource`，或者 CRD 没有启用 status 子资源。
 
-控制器写 status 时要带上它处理的那一版 generation，而不是“写 status 之后再 GET 一次看到的 generation”。顺序是：读对象，记住 generation，做完工作，把这个数字写进 `observedGeneration`。中途 spec 又被修改的话，写回去的数字会小于新的 generation，调用方能看出这条 status 已经旧了。这是正确结果，不是写入失败。
+控制器写 status 时，应记录它实际处理过的 generation，而不是写完 status 后再 GET 到的 generation。正确顺序是：读取对象并记住 generation，完成处理，再把这个数字写入 `observedGeneration`。如果处理期间 spec 又发生了变化，写回的数字就会小于最新 generation，调用方也就能识别出 status 已经过期。这是预期行为，不是写入失败。
 
-### 用数字把“过期”说死
+### 用数字判断 condition 是否过期
 
 设 generation 目前是 2，condition 是 Ready=True，observedGeneration 也是 2。这表示控制器看过 color=red 这一版，并且认为可以就绪。
 
@@ -87,11 +87,11 @@ Widget 的清单只保留 `spec`。status 只出现在集群里，由控制器�
 - 对象 generation 更大：status 描述的是旧版。可以当未知，不要当成功。
 - status 为 Unknown：控制器还没得出 True 或 False。不要把缺省当成 False。
 
-Unknown 是三态里的一等公民，不是空字符串。探针还没跑、依赖的缓存还没同步，都应该写 Unknown，而不是沿用上一次的 True。沿用上一次又不更新 observedGeneration，就会制造本节开头的假就绪。
+Unknown 是 condition 三态中的正常状态，不是空字符串。如果探针尚未执行、依赖缓存尚未同步，就应该写 Unknown，而不是沿用上一次的 True。沿用旧值又不更新 `observedGeneration`，正会造成前面所说的假就绪。
 
 ### 控制器不要用整对象 PUT 回写
 
-读到的对象里既有 spec 也有 status。新手控制器常把这份对象改完 status 再 PUT 回主资源。两条坏处叠在一起：主资源写入会忽略 status（白写），若实现上绕过子资源做了替换，又可能用读到的旧 spec 盖掉用户刚刚提交的新 spec。
+读到的对象同时包含 spec 和 status。一些控制器会修改 status 后，直接把整个对象 PUT 回主资源。这样不仅通常会让主资源忽略 status，写入毫无效果；如果实现绕过了 status 子资源，还可能用读取时的旧 spec 覆盖用户刚提交的新 spec。
 
 只向 `/status` 提交 status。spec 一个字节都不要放进这次请求的意图里。kubectl 的 `--subresource=status` 就是这条路径。自己的控制器里对应的是 status 子资源的 Update 或 Patch，不是主资源的 Update。
 
@@ -109,9 +109,9 @@ Git 侧的清单同样不要带 status。否则每次渲染都会和集群里的
 
 Deployment 一类内置对象通常也在 `status.observedGeneration` 记录控制器处理过的 generation。scale 之后对比它和 `.metadata.generation`。追不上，说明这一版 spec 还没被处理完，或者控制器没在跑。字段是否存在以你集群上的 `kubectl explain deployment.status.observedGeneration` 为准，不要凭记忆断言每个资源都有同名字段。Widget 实验不依赖这个内置字段。
 
-比较时不要把 condition 数组里“任意一条 observedGeneration 相等”当成整份 status 已更新。一条 Ready 追上了，另一条 `Progressing` 仍指向旧 generation，说明控制器只写了一半。读的人要按 type 逐条看，而不是取数组里的最大值凑一个结论。第 8 篇写控制器时，每一轮 reconcile 应更新它负责的全部 condition，让它们的 observedGeneration 一起前进。漏掉一条，调用方就会在两条结论之间摇摆。
+判断整份 status 时，不能只看到 condition 数组中“有一条”的 `observedGeneration` 已经追平就下结论。如果 Ready 已追上，而 `Progressing` 仍指向旧 generation，就说明控制器只写完了一部分。应当按 `type` 逐条检查，不能用数组中的最大值代替整体结论。第 8 篇编写控制器时，每轮 reconcile 都应更新控制器负责的全部 condition，让它们的 `observedGeneration` 一起前进；漏掉一条，调用方就会拿到彼此不一致的状态。
 
-还有一种假象来自缓存。控制器从 informer 读到的对象，generation 可能已经是集群上的新值，但 status 仍是上一轮自己写的。它若不再读一次 API Server，就用这份缓存计算“已经追上”，会把还没写出去的结论当成已写出去。实验里我们用 kubectl 直接打 API Server，没有这层缓存。自己写控制器时，以 PATCH 的响应或随后的 GET 为准，不要用发出请求之前的本地副本宣布成功。第 2 篇的 410 和缓存过期，在这里变成错误的 Ready。把“写 status 的响应码是 200”和“generation 已经对齐”分成两行记在实验笔记里，缺一不可。响应成功只说明 API Server 接受了这次写入，对齐要靠你再读一次对象。再读时如果 generation 又变了，就再写一轮，不要手工把旧 condition 改成相等，也不要为了让等式成立去回滚 spec。等式用来发现过期，不是用来涂改历史。
+缓存也可能造成假象。控制器从 informer 读到的对象可能已经是集群中的新 generation，但 status 仍是上一轮写入的结果。如果不再读取 API Server，就可能仅凭这份缓存判断“已经追平”，把尚未写出的结论当成已生效。本实验通过 kubectl 直接访问 API Server，不涉及这层缓存。自建控制器时，应以 PATCH 响应或随后一次 GET 的结果为准，不能根据发出请求前的本地副本宣布成功。第 2 篇讲过的 410 和缓存失效，在这里可能表现为错误的 Ready。实验笔记应分别记录“status 写入响应为 200”和“generation 已对齐”，两者缺一不可：响应成功只表示 API Server 接受了写入，是否对齐还要再读一次对象。如果再次读取时 generation 又变了，就继续 reconcile；不要手工改旧 condition 让数字相等，也不要为了满足等式回滚 spec。这个等式用于发现过期状态，不是用来篡改历史。
 
 ```mermaid
 sequenceDiagram
@@ -221,7 +221,7 @@ kubectl delete crd widgets.demo.example.com --ignore-not-found
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 写了 status，generation 也加一 | 请求打到了主资源，或 CRD 没有 status 子资源 | 确认命令里有 `--subresource=status`，CRD 该版本有 `subresources.status` |
+| 写了 status，generation 也加一 | 请求落到了主资源，或 CRD 没有启用 status 子资源 | 确认命令包含 `--subresource=status`，并检查 CRD 该版本是否配置了 `subresources.status` |
 | condition 是 True，但 spec 明显没生效 | `observedGeneration` 小于 `metadata.generation`，结论属于旧版 | 以 generation 相等为准，不要只看 status 布尔值 |
 | patch status 后字段消失 | schema 没声明这些 status 字段，被 pruning | 把字段补进 CRD 的 status schema |
 | `lastTransitionTime` 被拒绝 | 缺字段，或时间格式不是 date-time | 用 UTC 的 `YYYY-MM-DDTHH:MM:SSZ` |

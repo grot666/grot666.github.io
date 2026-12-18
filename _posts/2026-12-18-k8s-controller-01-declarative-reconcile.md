@@ -12,7 +12,7 @@ description: "用 ReplicaSet 被删掉的 Pod 讲清期望状态、实际状态�
 
 ## 学习目标
 
-读完并做完实验后，你应该能：
+读完本文并完成实验后，你将能够：
 
 - 指出一个对象里哪一段是期望状态（desired state），哪一段是实际状态（observed state），以及这两段分别由谁来写。
 - 解释“删掉一个 Pod 又长出来”并不是控制器记住了删除事件，而是它又看了一眼当前数量。
@@ -28,37 +28,37 @@ description: "用 ReplicaSet 被删掉的 Pod 讲清期望状态、实际状态�
 
 ## 引子
 
-把副本数设成 2，然后删掉其中一个 Pod。几秒后集群里又是两个 Running 的 Pod。日常排障时这像一句口诀：控制器“监听到删除，于是新建了一个”。
+把副本数设为 2，再删掉其中一个 Pod。几秒后，集群里又会出现两个 Running 的 Pod。排障时，人们常把它简化成一句话：控制器“收到了删除事件，于是新建了一个 Pod”。
 
-口诀在控制器没掉线时碰巧成立，解释不了另外三种情况。
+这个说法只在控制器一直在线、事件也没有遗漏时看起来合理，却解释不了下面几种情况：
 
 - 控制器进程刚好重启，删除发生在它还没连上 API Server 的那几秒。
 - watch 长连接断了，这条删除通知没有送到。
 - 你不是删 Pod，而是把一个本该有的 Pod 从来就没创建出来。
 
-三种情况下都没有“删除事件”可消费，但一个写对了的 ReplicaSet 控制器仍然会把 Pod 补到 2 个。它比较的不是事件，而是两份状态。
+这些情况里，并不一定有可供消费的“删除事件”，但实现正确的 ReplicaSet 控制器仍会把 Pod 补回 2 个。因为它比较的不是事件，而是两份状态。
 
 ## 正文
 
 ### 期望状态写在 spec，实际状态写在 status
 
-Kubernetes 对象把“你想要什么”和“系统看到了什么”分成两段。官方文档的说法是：带 `spec` 的对象，由你在创建时写下你希望它具备的特征，也就是期望状态；`status` 描述对象的当前状态，由 Kubernetes 系统及其组件填写和更新。
+Kubernetes 对象把“你想要什么”和“系统现在看到什么”分开记录。按照官方定义，带有 `spec` 的对象由你声明期望特征；`status` 则记录对象的当前状态，由 Kubernetes 系统及其组件填写和更新。
 
-[对象模型](https://kubernetes.io/docs/concepts/overview/working-with-objects/)里这两句话把写权限也分开了。人（或 GitOps 控制器）改 `spec`。工作负载控制器改 `status`，以及为了兑现 `spec` 而去创建、删除别的对象。把手工观测写进 Git 里的 `status`，等于把一份会过期的缓存当成期望。后面讲 Argo CD 时会反复碰到这个边界，这里先记住：Git 里应该是 `spec`。
+[对象模型](https://kubernetes.io/docs/concepts/overview/working-with-objects/)中的这项划分，也界定了谁应该写什么：人或 GitOps 控制器负责修改 `spec`；工作负载控制器负责更新 `status`，并通过创建或删除其他对象来实现 `spec`。如果把实际观测到的 `status` 写进 Git，就会把一份随时可能过期的快照当成期望。后面讨论 Argo CD 时还会反复遇到这个边界，此处先记住：Git 中保存的应是 `spec`。
 
-控制器文档把循环说得很短：控制器是观察集群状态的控制循环，在需要时自己动手或请求别人动手，把当前状态往期望状态推近。对象的 `spec` 表示期望状态，对应的控制器负责让当前状态靠近它。
+控制器文档对这一循环的概括很简洁：控制器持续观察集群状态，在需要时亲自操作或请求其他组件操作，使当前状态逐步接近期望状态。对象的 `spec` 记录期望状态，对应的控制器负责向这个目标靠拢。
 
-以 ReplicaSet 为例，期望状态里和数量有关的字段就是 `.spec.replicas`。官方说明是：ReplicaSet 的目的是在任意时刻维持一组稳定的副本 Pod；你用 `.spec.replicas` 指定应该同时跑多少个，控制器会创建或删除 Pod 来对齐这个数字。
+以 ReplicaSet 为例，与副本数量有关的期望状态就是 `.spec.replicas`。官方定义说，ReplicaSet 负责在任意时刻维持一组稳定运行的 Pod 副本；你通过 `.spec.replicas` 指定应同时运行多少个，控制器则会创建或删除 Pod，使实际数量符合这一设置。
 
 ### 先看水位，不看边沿
 
-可以把它想成空调，而且只用这一次类比。设定 22°C 是期望。控制器读当前温度。低于 22 就加热，高于 22 就制冷。它不保存“谁在 14:03 把窗户打开了”。窗户开过、传感器闪断过、控制器自己重启过，都不改变下一步：再读一次当前温度。
+可以把它理解成空调（只借用这一次类比）。期望温度是 22°C，控制器读取当前温度：低于 22°C 就加热，高于 22°C 就制冷。它不需要记录“14:03 有人打开了窗户”。无论窗户有没有开过、传感器有没有短暂断开、控制器有没有重启，下一步都一样：重新读取当前温度。
 
-这种“每次都按当前水位决策”的方式叫 level-triggered（电平触发）。相对的 edge-triggered（边沿触发）是：只在“温度变化”这个边沿上动作。漏掉一次边沿，系统就不知道该补什么。
+这种“每次都根据当前状态做决定”的方式叫 level-triggered（电平触发）。与之相对，edge-triggered（边沿触发）只在状态发生变化的那一刻执行动作；一旦漏掉某次变化，系统就缺少了判断依据。
 
-Kubernetes 控制器文档没有使用 level-triggered 这个词，但它描述的就是这件事：观察状态，把当前状态推向期望状态。Job 控制器是文档里的例子：Job 创建之后，期望是这份 Job 完成，控制器让当前状态朝这个期望靠近。完成与否看的是现在的 Job 状态，不是创建请求在消息队列里还在不在。
+Kubernetes 控制器文档没有使用 level-triggered 这个术语，但描述的正是这种机制：观察状态，并让当前状态接近期望状态。Job 控制器就是文档中的例子：Job 创建后，期望结果是任务完成。控制器判断时看的是 Job 当前的状态，而不是创建请求是否仍在消息队列中。
 
-所以控制器重启不是灾难。它醒来之后重新 list 一遍自己关心的对象，再逐个 reconcile。漏掉的事件不会留下永久缺口，除非它的动作本身不幂等。
+因此，控制器重启并不会让系统失控。它重新启动后，会重新 list 自己关心的对象，再逐个 reconcile。只要执行动作是幂等的，遗漏的事件就不会留下永久性的状态缺口。
 
 ```mermaid
 flowchart TD
@@ -80,7 +80,7 @@ flowchart TD
     创建一个 Pod
 ```
 
-看起来对。问题是 reconcile 会被调用多次：informer 重放、leader 切换、你自己的工作队列把同一个 key 入队两次。第一次调用已经创建了 Pod，但本地计数还没更新，第二次再创建，副本数就超过期望。
+这段逻辑乍看合理，但 reconcile 可能执行多次，例如 informer 重放、leader 切换，或工作队列把同一个 key 入队了两次。第一次调用已经创建 Pod，但本地计数尚未更新；第二次调用若再次创建，就会让副本数超过期望。
 
 幂等的写法先算差额，再只补差额：
 
@@ -92,13 +92,13 @@ flowchart TD
     删除多出来的 Pod
 ```
 
-第二次进入时，当前数量已经等于期望，差额是 0，函数什么都不做。这就是幂等。ReplicaSet 文档写的“创建或删除 Pod 以对齐 `.spec.replicas`”指的是这种对齐，不是“每收到一次删除就无条件新建一个”。
+第二次进入时，如果当前数量已经等于期望，差额就是 0，函数无需操作，这就是幂等。ReplicaSet 文档所说的“创建或删除 Pod 以对齐 `.spec.replicas`”，指的是这种按实际差额进行的对齐，而不是“每收到一次删除事件就无条件新建一个”。
 
-还有一个容易漏的细节：Pod 进入 Terminating 之后，短时间内对象还在。控制器如果把“正在删除的 Pod”算进现役数量，会以为还够；如果不算，又可能提前多创一个。官方 ReplicaSet 说明里提到，缩容或删除时 Pod 需要时间退出，总数可以短暂高于 `.spec.replicas`。所以“当前有几个”本身就需要定义清楚。本系列先把这个坑记在排障表里，第 5 篇讲删除和 finalizer 时再拆开。
+还有一个容易忽略的细节：Pod 进入 Terminating 后，对象短时间内仍然存在。如果控制器把这个“正在删除的 Pod”计入现役数量，可能误以为数量已经足够；如果不计入，又可能过早创建新 Pod。官方 ReplicaSet 说明也指出，缩容或删除 Pod 需要时间，因此总数可能短暂高于 `.spec.replicas`。可见，“当前有多少个”本身也需要明确计算规则。这里先将它记在排障表中，第 5 篇再结合删除与 finalizer 详细说明。
 
 ### Deployment 不直接数 Pod
 
-日常你操作的是 Deployment，不是 ReplicaSet。文档的原话是：Deployment 为 Pod 和 ReplicaSet 提供声明式更新。ReplicaSet 页面则建议：除非你要自己编排更新，否则不要直接使用 ReplicaSet；用 Deployment，把应用写在它的 `spec` 里。Deployment 页面还有一条直接的注意：不要去管理 Deployment 所拥有的 ReplicaSet。
+日常操作通常面对的是 Deployment，而不是 ReplicaSet。按照文档，Deployment 为 Pod 和 ReplicaSet 提供声明式更新；除非需要自行编排更新，否则应使用 Deployment 描述应用，不要直接管理 ReplicaSet。Deployment 文档也明确提醒：不要手动管理 Deployment 所拥有的 ReplicaSet。
 
 这两级控制器各看各的期望：
 
@@ -107,9 +107,9 @@ flowchart TD
 | Deployment | Deployment 的 `.spec.replicas` 和 Pod 模板 | 它名下 ReplicaSet 的副本数，以及滚动更新时新旧 ReplicaSet 的交替 |
 | ReplicaSet | ReplicaSet 的 `.spec.replicas` 和标签选择器 | 匹配标签且归它所有的 Pod 数量 |
 
-只改 Deployment 的副本数，Deployment 控制器去改 ReplicaSet 的 `spec`，ReplicaSet 控制器再去改 Pod。缩放 Deployment 不会因为副本数变化就触发一次滚动发布。文档写明：诸如缩放 Deployment 这类更新不会触发 rollout。换镜像才会换 Pod 模板，那是另一条路径。
+如果只修改 Deployment 的副本数，Deployment 控制器会先更新 ReplicaSet 的 `spec`，再由 ReplicaSet 控制器调整 Pod。仅仅缩放 Deployment 不会触发滚动更新；文档明确说明，这类缩放操作不会触发 rollout。更换镜像会改变 Pod 模板，走的则是另一条处理路径。
 
-因此“手动改副本数，看它被改回去”要改的是 **ReplicaSet**，不是 Deployment。改 Deployment 的 `.spec.replicas` 是在改期望本身，控制器会把集群做成新期望，不会把你的修改改回去。
+因此，要观察“手动改副本数后又被改回去”，应该修改 **ReplicaSet**，而不是 Deployment。修改 Deployment 的 `.spec.replicas` 是在改变期望本身，控制器会让集群符合新的期望，而不会把它改回原值。
 
 ## 动手实验
 
@@ -140,7 +140,7 @@ POD=$(kubectl get pod -l app=nginx -o jsonpath='{.items[0].metadata.name}')
 kubectl delete pod "$POD" --wait=false
 ```
 
-预期：旧 Pod 进入 Terminating，随后出现一个新 Pod，最终仍然是 2 个 Running。watch 里看不到“删除事件被某个控制器日志确认”。你看到的是结果：数量回到 `.spec.replicas`。
+预期结果是：旧 Pod 先进入 Terminating，随后出现一个新 Pod，最终仍有 2 个 Running Pod。watch 中不一定能看到“控制器已经确认删除事件”这一过程，你观察到的是最终结果：Pod 数量回到了 `.spec.replicas`。
 
 对照：如果对象没有控制器，删除就是真的没了。可以建一个裸 Pod 再删掉，它不会回来。
 
@@ -166,7 +166,7 @@ kubectl get rs "$RS" -o jsonpath='replicas={.spec.replicas} ready={.status.ready
 
 预期：Deployment 的 `.spec.replicas` 仍是 2。ReplicaSet 的 `.spec.replicas` 会回到 2，而不是停在 5。中间可能闪过大于 2 的 Pod 数，那是第 1 节说的短暂超额，等 Terminating 结束应回到 2。
 
-这就是“改回去”：你改的是下一层对象的期望，上一层控制器认为那不是自己的期望，于是再写一次。
+这就是所谓的“改回去”：你修改了下一层对象的期望，而上一层控制器认为这不符合自己的期望，因此会再次写回。
 
 如果你执行的是 `kubectl scale deployment/nginx --replicas=5`，那是在修改期望。结果应稳定在 5，控制器不会改回 2。两种命令都跑一遍，把输出留在笔记里。
 
